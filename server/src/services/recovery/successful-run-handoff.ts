@@ -47,6 +47,15 @@ const RECURRING_ROUTINE_STEADY_STATE_POLICIES = new Set<string>([
   "skip_if_active",
 ]);
 
+// Routine execution issues stay `in_progress` between cron fires by design — one
+// open issue is coalesced across dispatches (see issues_open_routine_execution_uq).
+// Their disposition is owned by the routine lifecycle, not by the missing-disposition
+// handoff, so a successful routine run must not be treated as a missing next step.
+// Backported from upstream master (OOP-8192): the handoff wake cost the CI-triage
+// routine $37.14 of a $44.45 fire — two 3600 s forensic runs that timed out — and
+// the timeout handed the card to another agent, which repeated the archaeology.
+const ROUTINE_EXECUTION_ORIGIN_KIND = "routine_execution";
+
 const IDEMPOTENT_HANDOFF_WAKE_STATUSES = [
   "queued",
   "deferred_issue_execution",
@@ -478,6 +487,9 @@ export function decideSuccessfulRunHandoff(input: {
     return { kind: "skip", reason: "missing issue comment retry owns the next action" };
   }
   if (!issue) return { kind: "skip", reason: "issue not found" };
+  if (issue.originKind === ROUTINE_EXECUTION_ORIGIN_KIND) {
+    return { kind: "skip", reason: "routine execution owns its own disposition" };
+  }
   if (!agent) return { kind: "skip", reason: "agent not found" };
   if (issue.companyId !== run.companyId || agent.companyId !== run.companyId) {
     return { kind: "skip", reason: "company scope mismatch" };

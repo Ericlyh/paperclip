@@ -256,6 +256,13 @@ describe("successful run handoff decision", () => {
     });
   });
 
+  it("does not queue when the issue is a routine execution card", () => {
+    expect(decide({ issue: { ...issue, originKind: "routine_execution" } as any })).toEqual({
+      kind: "skip",
+      reason: "routine execution owns its own disposition",
+    });
+  });
+
   it("still queues for non-plugin origin kinds", () => {
     expect(decide({ issue: { ...issue, originKind: "manual" } as any }).kind).toBe("enqueue");
     expect(decide({ issue: { ...issue, originKind: null } as any }).kind).toBe("enqueue");
