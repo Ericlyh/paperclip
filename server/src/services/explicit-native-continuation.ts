@@ -177,6 +177,30 @@ export async function pendingContinuationDecisionWaits(db: Db, companyId: string
   return new Set(rows.map(row => row.id));
 }
 
+/** Whether the input being admitted was recorded before the run stopped,
+ * compared at the precision the database stored it.
+ *
+ * The authorized instant and the run's finish are stamped by two different
+ * clocks: the database writes a receipt, a comment or an interaction with
+ * microseconds, the server writes the run's finish with milliseconds.  Read
+ * as JS Dates both sides are rounded down to the millisecond, so an input
+ * recorded a fraction of a millisecond after the finish compares EQUAL to it,
+ * and a `<=` comparison reads "equal" as "arrived before the stop" and
+ * refuses the user's message with a reason that is not true.  The database
+ * still holds the input as it stored it, so let it compare the two instants
+ * there. */
+async function inputPredatesStop(db: Db, input: {
+  authorizedRecordedAt: SQL | null;
+  boundary: Date;
+}): Promise<boolean> {
+  // Without a recorded instant the authorization came from the server's own
+  // clock, and the comparison the caller already made was exact.
+  if (!input.authorizedRecordedAt) return true;
+  const [row] = await db.execute<{ predates: boolean }>(sql`select
+    (${input.authorizedRecordedAt}) <= ${input.boundary.toISOString()}::timestamptz as predates`);
+  return row?.predates === true;
+}
+
 /** Called under the issue lock, in the transaction that creates the new turn.
  * A user request authorizes a new conversation, not replay of the failed run.
  * Unknown action outcomes and all prior records stay intact.
@@ -285,6 +309,16 @@ export async function admitExplicitNativeContinuation(input: {
     return blocked("send_intent_missing", "Send the saved message again to continue.");
   const authorizedAt = nativeQueuedSend ? interruptRequestedAt!
     : response?.comment.createdAt ?? comment?.createdAt ?? retryWake?.requestedAt ?? new Date();
+  // The instant the database recorded for that authorization, kept as a
+  // database expression so the comparison with the run's finish can be made
+  // on the values the database stored, at the precision it stored them.
+  const authorizedRecordedAt: SQL | null = nativeQueuedSend ? null
+    : response ? sql`(select coalesce(${issueThreadInteractions.resolvedAt}, ${issueThreadInteractions.updatedAt})
+        from ${issueThreadInteractions} where ${issueThreadInteractions.id} = ${response.comment.id})`
+    : comment ? sql`(select ${issueComments.createdAt} from ${issueComments} where ${issueComments.id} = ${comment.id})`
+    : retryWake ? sql`(select ${agentWakeupRequests.requestedAt} from ${agentWakeupRequests}
+        where ${agentWakeupRequests.id} = ${retryWake.id})`
+    : null;
   if (!input.dryRun) await preserveTaskRemoteWorkspaceWriter(db, companyId, issueId);
   blocker = await getExecutionBlocker(db, companyId, issueId);
   const [boundary] = await db.select({ createdAt: issueComments.createdAt }).from(issues).innerJoin(issueComments, and(
@@ -385,7 +419,10 @@ export async function admitExplicitNativeContinuation(input: {
     if (!run || run.agentId !== agentId || !terminal.includes(run.status) ||
         (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) !== issueId ||
         !run.finishedAt) return blocked("source_unavailable", "The previous execution has not finished or its owner changed. Your message is saved.");
-    if (!queuedInterrupt && !queuedRequest && authorizedAt <= userStopBoundaryAt(run)!) return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
+    const stopBoundary = userStopBoundaryAt(run)!;
+    if (!queuedInterrupt && !queuedRequest && authorizedAt <= stopBoundary
+        && await inputPredatesStop(db, { authorizedRecordedAt, boundary: stopBoundary }))
+      return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
     if (adapterExecutionControls.has(run.id)) return blocked("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
     const [coordinator] = await db.select().from(nativeRunFinalizations).where(and(
       eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, run.id),

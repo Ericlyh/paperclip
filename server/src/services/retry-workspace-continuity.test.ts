@@ -4,7 +4,7 @@ import { lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agentWakeupRequests, agents, applyPendingMigrations, companies, createDb, environmentLeases, executionWorkspaces,
@@ -105,9 +105,34 @@ describe.skipIf(!support.supported)("Retry workspace continuity after exhausted 
     return { companyId, agentId, issueId, source, workspace, worktree, primary, branchName, action };
   }
 
-  async function retry(f: Awaited<ReturnType<typeof seed>>) {
+  /** Pins the retry receipt and the source run's finish to instants that order
+   * them exactly.
+   *
+   * The receipt is stamped by the database, which writes microseconds, and the
+   * source's finish by the server, which writes milliseconds, so the wall
+   * clock alone cannot say which came first: read as JS Dates the receipt's
+   * microseconds are rounded away and a receipt recorded a fraction of a
+   * millisecond after the finish compares equal to it.  `receiptOffsetUs` is
+   * how far the receipt sits from the finish in microseconds; a negative
+   * value means the receipt predates the stop. */
+  async function pinOrdering(f: Awaited<ReturnType<typeof seed>>,
+    receipt: { requestId?: string | null }, receiptOffsetUs: number) {
+    const finish = new Date(Math.floor(Date.now() / 1000) * 1000);
+    await db.update(agentWakeupRequests).set({
+      requestedAt: sql`${finish.toISOString()}::timestamptz + (${receiptOffsetUs} * interval '1 microsecond')`,
+    }).where(eq(agentWakeupRequests.id, receipt.requestId!));
+    await db.update(heartbeatRuns).set({ finishedAt: finish }).where(eq(heartbeatRuns.id, f.source.id));
+  }
+
+  async function retry(f: Awaited<ReturnType<typeof seed>>, options?: {
+    /** Orders the receipt against the source's finish instead of leaving the
+     * ordering to the wall clock. */
+    receiptOffsetUs?: number;
+    blocked?: string[];
+  }) {
     const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: "board",
       observedRunId: f.source.id, idempotencyKey: randomUUID() });
+    if (options?.receiptOffsetUs !== undefined) await pinOrdering(f, receipt, options.receiptOffsetUs);
     const successorRunId = randomUUID();
     const blocked: string[] = [];
     const continuation = await db.transaction(async tx => {
@@ -122,8 +147,9 @@ describe.skipIf(!support.supported)("Retry workspace continuity after exhausted 
         .where(eq(agentWakeupRequests.id, receipt.requestId!));
       return admitted;
     });
-    expect(blocked).toEqual([]);
-    expect(continuation).toMatchObject({ previousRunId: f.source.id, taskRetryRequestId: receipt.requestId });
+    expect(blocked).toEqual(options?.blocked ?? []);
+    if (!options?.blocked?.length)
+      expect(continuation).toMatchObject({ previousRunId: f.source.id, taskRetryRequestId: receipt.requestId });
     const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, successorRunId));
     return { successor, requestId: receipt.requestId!, readiness: await readFreshWorkspaceReadiness(db, successor) };
   }
@@ -200,16 +226,18 @@ describe.skipIf(!support.supported)("Retry workspace continuity after exhausted 
         .where(eq(executionWorkspaces.id, f.workspace.id));
       if (unsafe === "repair_required") await db.update(heartbeatRuns).set({ resultJson: { workspaceRestoreFailure: "restore_failed" } })
         .where(eq(heartbeatRuns.id, f.source.id));
-      // The source settled just now; an operation it started in this server process may still be running.
+      // The source settled just before the Retry was requested; an operation it
+      // started in this server process may still be running.  The receipt and
+      // the source's finish are pinned to instants that order them exactly, so
+      // this case does not depend on the wall clock.
       if (unsafe === "live_source_operation") {
-        await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.source.id));
         await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.workspace.id,
           heartbeatRunId: f.source.id, issueId: f.issueId, phase: "worktree_prepare", status: "running", startedAt: new Date(Date.now() - 1_000) });
       }
       if (unsafe === "export_pending") await db.update(issueRecoveryActions).set({ evidence: { ...f.action.evidence,
         systemRecovery: { ...readSystemRecovery(f.action.evidence)!, state: "running" } } })
         .where(eq(issueRecoveryActions.id, f.action.id));
-      const { readiness, successor } = await retry(f);
+      const { readiness, successor } = await retry(f, unsafe === "live_source_operation" ? { receiptOffsetUs: 500 } : undefined);
       expect(readiness).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: f.source.id });
       // The fresh attempt names the retained directory only when reuse would also
       // trust it as a source: task-owned, local, settled and with no other writer.
@@ -221,4 +249,19 @@ describe.skipIf(!support.supported)("Retry workspace continuity after exhausted 
       const [task] = await db.select().from(issues).where(and(eq(issues.id, f.issueId), eq(issues.companyId, f.companyId)));
       expect(task.executionWorkspaceId).toBe(f.workspace.id);
     }, 30_000);
+
+  it("blocks a Retry whose receipt was recorded before the source run stopped", async () => {
+    const f = await seed("exhausted_generation");
+    // The receipt is stamped half a millisecond before the source's finish:
+    // the message arrived before the previous run stopped, and must not be
+    // admitted.
+    await retry(f, { receiptOffsetUs: -500, blocked: ["message_predates_stop"] });
+  }, 30_000);
+
+  it("admits a Retry whose receipt was recorded after the source run stopped", async () => {
+    const f = await seed("exhausted_generation");
+    // A whole millisecond after the source's finish the Retry is a new
+    // direction, and must be admitted.
+    await retry(f, { receiptOffsetUs: 1000 });
+  }, 30_000);
 });
