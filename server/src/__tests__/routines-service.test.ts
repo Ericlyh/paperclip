@@ -1884,6 +1884,55 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(new Set(routineIssues.map((issue) => issue.originFingerprint)).size).toBe(2);
   });
 
+  it("does not let a blocked execution issue with a live run suppress the next fire", async () => {
+    const { companyId, agentId, projectId, svc } = await seedFixture();
+    const userId = randomUUID();
+    const routine = await svc.create(
+      companyId,
+      {
+        projectId,
+        goalId: null,
+        parentIssueId: null,
+        title: "zombie execution slot",
+        description: "A tick that keeps failing",
+        assigneeAgentId: agentId,
+        priority: "medium",
+        status: "active",
+        concurrencyPolicy: "skip_if_active",
+        catchUpPolicy: "skip_missed",
+        variables: [],
+      },
+      {},
+    );
+
+    const first = await svc.runRoutine(routine.id, { source: "manual" }, { userId });
+    expect(first.status).toBe("issue_created");
+    expect(first.linkedIssueId).toBeTruthy();
+
+    // The trap: the execution issue is `blocked` -- its run died and the
+    // terminal-run recovery moved it there -- but it still carries a live
+    // `queued` run, a zombie. A blocked execution is DEAD: the run that
+    // would have delivered it is gone. Before this was fixed the next fire
+    // found that zombie, skipped against it, and the routine went dark
+    // with no run row and no issue to show for it (OOP-8643).
+    const zombieRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: zombieRunId,
+      companyId,
+      agentId,
+      status: "queued",
+    });
+    await db
+      .update(issues)
+      .set({ status: "blocked", executionRunId: zombieRunId })
+      .where(eq(issues.id, first.linkedIssueId!));
+
+    const second = await svc.runRoutine(routine.id, { source: "manual" }, { userId });
+    expect(second.status).toBe("issue_created");
+    expect(second.linkedIssueId).toBeTruthy();
+    expect(second.linkedIssueId).not.toBe(first.linkedIssueId);
+  });
+
   it("interpolates routine variables into the execution issue and stores resolved values", async () => {
     const { companyId, agentId, projectId, svc } = await seedFixture();
     const variableRoutine = await svc.create(

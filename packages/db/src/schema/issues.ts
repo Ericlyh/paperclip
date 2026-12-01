@@ -121,11 +121,22 @@ export const issues = pgTable(
     openRoutineExecutionIdx: uniqueIndex("issues_open_routine_execution_uq")
       .on(table.companyId, table.originKind, table.originId, table.originFingerprint)
       .where(
+        // A `blocked` execution issue is DEAD: its run died and the
+        // terminal-run recovery moved it there, or the tick failed and the
+        // routine blocked it on purpose. Either way it will never deliver,
+        // so it must not hold the routine's single execution slot.
+        //
+        // It used to be in this list, and a blocked card that still
+        // carried a live run -- a zombie -- then owned the slot: the next
+        // fire could not bind a run to its new execution issue and died
+        // on a unique-key violation, or was skipped against the zombie by
+        // the live-execution check. The routine went dark with no run row
+        // and no issue to show for it (OOP-8643).
         sql`${table.originKind} = 'routine_execution'
           and ${table.originId} is not null
           and ${table.hiddenAt} is null
           and ${table.executionRunId} is not null
-          and ${table.status} in ('backlog', 'todo', 'in_progress', 'in_review', 'blocked')`,
+          and ${table.status} in ('backlog', 'todo', 'in_progress', 'in_review')`,
       ),
     activeLivenessRecoveryIncidentIdx: uniqueIndex("issues_active_liveness_recovery_incident_uq")
       .on(table.companyId, table.originKind, table.originId)

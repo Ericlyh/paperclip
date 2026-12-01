@@ -81,7 +81,22 @@ import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "./is
 import { logActivity } from "./activity-log.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
-const OPEN_ISSUE_STATUSES = ["backlog", "todo", "in_progress", "in_review", "blocked"];
+// A `blocked` execution issue is one whose execution path is GONE.
+//
+// The terminal-run recovery moves an issue there when its run dies, and a
+// routine's own escalation rule blocks a failed tick on purpose -- both
+// mean "this fire will not deliver through this issue". The missed-fire
+// watchdog already reads it that way (`DEAD_EXECUTION_STATUSES` is
+// `("cancelled", "blocked")`).
+//
+// The scheduler's live-execution check disagreed with that definition, and
+// the disagreement is what let a stale blocked card that still carried a
+// zombie `queued` run pin a routine's dispatch slot: the next fire found a
+// "live" execution to coalesce into and skipped, forever, with no run row
+// and no issue to show for it. Excluding `blocked` from the live set is
+// what makes the scheduler and the watchdog agree on what a dead
+// execution is (OOP-8643).
+const LIVE_EXECUTION_ISSUE_STATUSES = ["backlog", "todo", "in_progress", "in_review"];
 const LIVE_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
 const MAX_CATCH_UP_RUNS = 25;
 const MAX_ROUTINE_REVISIONS = 100;
@@ -1222,7 +1237,7 @@ export function routineService(
           eq(issues.companyId, companyId),
           eq(issues.originKind, "routine_execution"),
           inArray(issues.originId, routineIds),
-          inArray(issues.status, OPEN_ISSUE_STATUSES),
+          inArray(issues.status, LIVE_EXECUTION_ISSUE_STATUSES),
           visibleIssueCondition(),
         ),
       )
@@ -1260,7 +1275,7 @@ export function routineService(
             eq(issues.companyId, companyId),
             eq(issues.originKind, "routine_execution"),
             inArray(issues.originId, missingRoutineIds),
-            inArray(issues.status, OPEN_ISSUE_STATUSES),
+            inArray(issues.status, LIVE_EXECUTION_ISSUE_STATUSES),
             visibleIssueCondition(),
           ),
         )
@@ -1578,7 +1593,7 @@ export function routineService(
           eq(issues.companyId, routine.companyId),
           eq(issues.originKind, originKind),
           eq(issues.originId, originId),
-          inArray(issues.status, OPEN_ISSUE_STATUSES),
+          inArray(issues.status, LIVE_EXECUTION_ISSUE_STATUSES),
           visibleIssueCondition(),
           ...(fingerprintCondition ? [fingerprintCondition] : []),
         ),
@@ -1604,7 +1619,7 @@ export function routineService(
           eq(issues.companyId, routine.companyId),
           eq(issues.originKind, originKind),
           eq(issues.originId, originId),
-          inArray(issues.status, OPEN_ISSUE_STATUSES),
+          inArray(issues.status, LIVE_EXECUTION_ISSUE_STATUSES),
           visibleIssueCondition(),
           ...(fingerprintCondition ? [fingerprintCondition] : []),
         ),

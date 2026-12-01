@@ -402,7 +402,21 @@ export function routineRoutes(
       action: "routine.updated",
       entityType: "routine",
       entityId: routine.id,
-      details: { title: updated?.title ?? routine.title },
+      details: {
+        title: updated?.title ?? routine.title,
+        // The status belongs in the activity trail, not just in the
+        // revision snapshot. A routine can go dark without leaving a
+        // single row anywhere else: a paused routine is never claimed by
+        // the scheduler, so it produces no run, no issue and no
+        // suppression entry, and the only trace of a 100-day stall was
+        // the ABSENCE of rows (OOP-8643). `routine_revisions.snapshot`
+        // keeps the status per revision and is what made the pause
+        // diagnosable at all, but a reader scanning the activity log
+        // needs it here too -- and the previous status is what makes a
+        // pause or a resume legible as a transition.
+        status: updated?.status ?? routine.status,
+        previousStatus: routine.status,
+      },
     });
     if (updated && updated.latestRevisionId !== routine.latestRevisionId) {
       await remapRoutineDescriptionAnnotations(req, routine.id);
