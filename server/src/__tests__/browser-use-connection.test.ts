@@ -1749,7 +1749,12 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
     });
     it("dates a new cumulative delta in its capture month and keeps that receipt's retry time stable", async () => {
       const f = await fixture();
-      const before = new Date("2026-11-30T23:59:59.900Z"), after = new Date("2026-12-01T00:00:00.100Z");
+      // Anchor the rollover to the next UTC month boundary instead of fixed calendar
+      // dates: the frozen clock has to stay ahead of the database clock, otherwise the
+      // session lease that guards accounting expires mid-test and no receipt is captured.
+      const realNow = new Date();
+      const monthStart = Date.UTC(realNow.getUTCFullYear(), realNow.getUTCMonth() + 1, 1, 0, 0, 0, 0);
+      const before = new Date(monthStart - 100), after = new Date(monthStart + 100);
       vi.useFakeTimers({ toFake: ["Date"] });
       try {
         vi.setSystemTime(before);
@@ -1766,7 +1771,7 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
         expect(captured).toMatchObject({ eventsDrained: 0, result: { paperclipBudgetHold: {
           accountedCentsExact: "15.0000000", receipt: { totalCentsExact: "20.0000000", occurredAt: after.toISOString() },
         } } });
-        vi.setSystemTime(new Date("2026-12-01T00:00:05.100Z"));
+        vi.setSystemTime(new Date(after.getTime() + 5_000));
         f.usage("0.99");
         await f.tick(); await f.tick();
         const events = await db.select({ cents: sql<string>`${costEvents.costCents}::text`, occurredAt: costEvents.occurredAt })
