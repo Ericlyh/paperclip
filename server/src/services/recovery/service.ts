@@ -369,7 +369,12 @@ const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
 const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
 export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = 60 * 60 * 1000;
 
-const PROVIDER_QUOTA_ERROR_RE =
+// Shared with the heartbeat service so BOTH error classifiers agree on what a
+// provider-quota refusal looks like. The heartbeat service classifies the same
+// failures before it decides whether to retry or block an issue, and a
+// disagreement between the two is what let a quota window strand an issue
+// (OOP-6225).
+export const PROVIDER_QUOTA_ERROR_RE =
   /(?:you(?:'|’)ve hit your usage limit|usage limit(?: reached| exceeded)?|provider quota|quota (?:limit )?exceeded|model (?:is )?at capacity)/i;
 // Provider quota refusals reach the recovery pass under several error codes.
 // MiniMax's token-plan rejection (429, code 2056) surfaces as
@@ -381,7 +386,7 @@ const PROVIDER_QUOTA_ERROR_RE =
 // `unblockDescriptor`, so nothing re-dispatches it (OOP-6225). The error
 // text still has to match PROVIDER_QUOTA_ERROR_RE, so only quota-shaped
 // failures change behaviour.
-const PROVIDER_QUOTA_ERROR_CODES = new Set<string>([
+export const PROVIDER_QUOTA_ERROR_CODES = new Set<string>([
   "adapter_failed",
   "provider_quota",
   "acpx_turn_failed",

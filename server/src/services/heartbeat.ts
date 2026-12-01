@@ -239,7 +239,12 @@ import {
   resolveRecoveryWorkClass,
   withRecoveryModelProfileHint,
 } from "./recovery/model-profile-hint.js";
-import { ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS as RECOVERY_ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS, recoveryService } from "./recovery/service.js";
+import {
+  ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS as RECOVERY_ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS,
+  PROVIDER_QUOTA_ERROR_CODES,
+  PROVIDER_QUOTA_ERROR_RE,
+  recoveryService,
+} from "./recovery/service.js";
 import {
   buildIssueReviewPathLostIdempotencyKey,
   decideIssueReviewPathRecovery,
@@ -612,14 +617,33 @@ function resolveCodexTransientFallbackMode(attempt: number): CodexTransientFallb
   return "fresh_session_safer_invocation";
 }
 
-function readHeartbeatRunErrorFamily(
-  run: Pick<typeof heartbeatRuns.$inferSelect, "errorCode" | "resultJson">,
+export function readHeartbeatRunErrorFamily(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "errorCode" | "resultJson" | "error">,
 ) {
   const resultJson = parseObject(run.resultJson);
   const persistedFamily = readNonEmptyString(resultJson.errorFamily);
   if (persistedFamily) return persistedFamily;
 
   if (run.errorCode === "provider_quota") {
+    return "provider_quota";
+  }
+  // A provider-quota refusal is recognised from its error TEXT, because the
+  // adapter reports it under a generic turn-failure code: MiniMax's
+  // token-plan rejection (429, code 2056) surfaces as `acpx_turn_failed` or
+  // `claude_transient_upstream`, never as `provider_quota`. Without this the
+  // refusal looked like an ordinary failure, so the immediate-recovery path
+  // retried it, the retry died the same way, and the issue was moved to
+  // `blocked` with a generic "no live execution path" notice, no first-class
+  // blocker and no `unblockDescriptor` — nothing re-dispatched it, and the
+  // recovery service's quota path could never reach it either (it only
+  // considers `todo`/`in_progress`/`in_review`). That is the stranding this
+  // issue tracks (OOP-6225). Classifying it here routes the run into the
+  // bounded-transient-retry path, which keeps a live execution path on the
+  // issue so the recovery service can park it with a quota monitor.
+  if (
+    PROVIDER_QUOTA_ERROR_CODES.has(run.errorCode ?? "") &&
+    PROVIDER_QUOTA_ERROR_RE.test(readProviderQuotaErrorText(run, resultJson))
+  ) {
     return "provider_quota";
   }
   if (
@@ -630,6 +654,19 @@ function readHeartbeatRunErrorFamily(
     return "transient_upstream";
   }
   return null;
+}
+
+// The run's own error text plus the adapter's failure summary. The quota
+// refusal is reported in both: `heartbeat_runs.error` carries the raw
+// "Request rejected (429) ... (2056)" message and `result_json.summary`
+// carries the adapter's copy of it.
+function readProviderQuotaErrorText(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "error">,
+  resultJson: Record<string, unknown>,
+) {
+  return [run.error ?? "", readNonEmptyString(resultJson.summary) ?? "", JSON.stringify(resultJson)].join(
+    "\n",
+  );
 }
 
 function isMaxTurnExhaustionRun(
@@ -653,7 +690,7 @@ function readTransientRetryNotBeforeFromRun(run: Pick<typeof heartbeatRuns.$infe
 }
 
 function readTransientRecoveryContractFromRun(
-  run: Pick<typeof heartbeatRuns.$inferSelect, "errorCode" | "resultJson">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "errorCode" | "resultJson" | "error">,
 ) {
   const errorFamily = readHeartbeatRunErrorFamily(run);
   return errorFamily === "transient_upstream" || errorFamily === "provider_quota"
