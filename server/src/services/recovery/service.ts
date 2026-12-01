@@ -371,6 +371,22 @@ export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = 60 * 60 * 1000;
 
 const PROVIDER_QUOTA_ERROR_RE =
   /(?:you(?:'|’)ve hit your usage limit|usage limit(?: reached| exceeded)?|provider quota|quota (?:limit )?exceeded|model (?:is )?at capacity)/i;
+// Provider quota refusals reach the recovery pass under several error codes.
+// MiniMax's token-plan rejection (429, code 2056) surfaces as
+// `acpx_turn_failed` — the ACP client's generic turn error — and as
+// `claude_transient_upstream` in the claude_local adapter, not as
+// `adapter_failed`. Without admitting those codes here, a quota window
+// strands every issue it touches: terminal-run recovery moves the issue to
+// `blocked` with a generic comment, no first-class blocker and no
+// `unblockDescriptor`, so nothing re-dispatches it (OOP-6225). The error
+// text still has to match PROVIDER_QUOTA_ERROR_RE, so only quota-shaped
+// failures change behaviour.
+const PROVIDER_QUOTA_ERROR_CODES = new Set<string>([
+  "adapter_failed",
+  "provider_quota",
+  "acpx_turn_failed",
+  "claude_transient_upstream",
+]);
 const CONFIGURATION_INCOMPLETE_ERROR_RE =
   /(?:model_not_found|model [^\n]{0,120} not found|missing (?:api )?(?:key|credentials?)|credentials? (?:are |is )?missing|no (?:api )?(?:key|credentials?) (?:was |were )?(?:found|configured|provided)|api key (?:is )?(?:not set|unavailable))/i;
 
@@ -451,19 +467,22 @@ export function classifyAdapterFailureForRecovery(
   latestRun: Pick<NonNullable<LatestIssueRun>, "error" | "errorCode" | "resultJson">,
   now = new Date(),
 ): AdapterFailureRecoveryClassification {
-  if (
-    latestRun.errorCode !== "adapter_failed" &&
-    latestRun.errorCode !== "provider_quota" &&
-    latestRun.errorCode !== "configuration_incomplete"
-  ) {
+  const errorCode = latestRun.errorCode ?? "";
+  if (!PROVIDER_QUOTA_ERROR_CODES.has(errorCode) && errorCode !== "configuration_incomplete") {
     return null;
   }
   const resultJson = parseObject(latestRun.resultJson);
-  const error = [latestRun.errorCode ?? "", latestRun.error ?? "", JSON.stringify(resultJson)].join("\n");
-  if (latestRun.errorCode === "configuration_incomplete" || CONFIGURATION_INCOMPLETE_ERROR_RE.test(error)) {
+  const error = [errorCode, latestRun.error ?? "", JSON.stringify(resultJson)].join("\n");
+  // `configuration_incomplete` stays limited to the codes that already carried
+  // it. Admitting the quota codes below must not turn an arbitrary turn
+  // failure into a configuration diagnosis.
+  if (
+    errorCode === "configuration_incomplete" ||
+    ((errorCode === "adapter_failed" || errorCode === "provider_quota") && CONFIGURATION_INCOMPLETE_ERROR_RE.test(error))
+  ) {
     return { kind: "configuration_incomplete" };
   }
-  if (latestRun.errorCode !== "provider_quota" && !PROVIDER_QUOTA_ERROR_RE.test(error)) return null;
+  if (errorCode !== "provider_quota" && !PROVIDER_QUOTA_ERROR_RE.test(error)) return null;
 
   const persistedRetryAt = readNonEmptyString(resultJson.retryNotBefore) ??
     readNonEmptyString(resultJson.transientRetryNotBefore) ??
