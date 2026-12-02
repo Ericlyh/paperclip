@@ -108,6 +108,31 @@ describe("heartbeat model profile application", () => {
     });
   });
 
+  it("applies the standard profile as medium effort while keeping the agent's primary model", async () => {
+    const modelProfile = resolveModelProfileApplication({
+      adapterModelProfiles: await listAdapterModelProfiles("claude_local"),
+      agentRuntimeConfig: {},
+      issueModelProfile: "standard",
+      contextSnapshot: {},
+    });
+
+    const merged = mergeModelProfileAdapterConfig({
+      baseConfig: { model: "primary", effort: "xhigh" },
+      modelProfile,
+      issueAdapterConfig: null,
+    });
+
+    expect(modelProfile).toMatchObject({
+      requested: "standard",
+      requestedBy: "issue_override",
+      applied: "standard",
+      configSource: "adapter_default",
+      fallbackReason: null,
+      adapterConfig: { effort: "medium" },
+    });
+    expect(merged).toEqual({ model: "primary", effort: "medium" });
+  });
+
   it("falls back to the primary config when the adapter does not support the requested profile", () => {
     const modelProfile = resolveModelProfileApplication({
       adapterModelProfiles: [],

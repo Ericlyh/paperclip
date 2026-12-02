@@ -29,6 +29,15 @@ export const modelProfiles: AdapterModelProfileDefinition[] = [
     },
     source: "adapter_default",
   },
+  {
+    key: "standard",
+    label: "Standard",
+    description: "Keep the agent's primary model but reason at the medium effort level.",
+    adapterConfig: {
+      effort: "medium",
+    },
+    source: "adapter_default",
+  },
 ];
 
 export const agentConfigurationDoc = `# claude_local agent configuration

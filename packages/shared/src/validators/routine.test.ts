@@ -90,6 +90,7 @@ describe("routine validators", () => {
 
   it("validates routine model profile values", () => {
     expect(updateRoutineSchema.parse({ modelProfile: "cheap" }).modelProfile).toBe("cheap");
+    expect(updateRoutineSchema.parse({ modelProfile: "standard" }).modelProfile).toBe("standard");
     expect(updateRoutineSchema.parse({ modelProfile: null }).modelProfile).toBeNull();
     expect(() => updateRoutineSchema.parse({ modelProfile: "turbo" })).toThrow();
   });

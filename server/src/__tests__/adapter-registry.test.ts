@@ -261,11 +261,16 @@ describe("server adapter registry", () => {
     expect(adapter!.supportsLocalAgentJwt).toBe(true);
   });
 
-  it("built-in local adapters declare cheap model profile defaults where supported", async () => {
+  it("built-in local adapters declare their model profile defaults where supported", async () => {
     await expect(listAdapterModelProfiles("claude_local")).resolves.toEqual([
       expect.objectContaining({
         key: "cheap",
         adapterConfig: expect.objectContaining({ model: "claude-sonnet-4-6" }),
+        source: "adapter_default",
+      }),
+      expect.objectContaining({
+        key: "standard",
+        adapterConfig: expect.objectContaining({ effort: "medium" }),
         source: "adapter_default",
       }),
     ]);
