@@ -11,6 +11,55 @@ async function publishState(statePath: string, state: unknown) {
   await fs.rename(nextPath, statePath);
 }
 
+// A connect-path failure has to report WHAT failed instead of burning the
+// whole vitest budget. `persist()` only runs on the success path of `start()`,
+// so a connect that fails first leaves the persist promise pending forever
+// and the case dies as an opaque "Test timed out in 90000ms" with no
+// diagnostic at all.
+//
+// The budget sits above the product's own deadlines (5s startup + 10s
+// sign-in), so a genuine product timeout still reports its own message, and
+// below the 30s default test timeout, so the case's message wins over
+// vitest's.
+const CONNECT_BUDGET_MS = 20_000;
+
+function describeError(error: unknown): string {
+  if (error instanceof Error) {
+    return error.cause instanceof Error
+      ? `${error.message} (cause: ${error.cause.message})`
+      : error.message;
+  }
+  return String(error);
+}
+
+// Await `promise`, but fail with a message that names the step instead of
+// letting the case time out with nothing to show for it.
+async function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${what} did not settle within ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+// A promise that rejects when the connect settles before `persist()` ran, so
+// a case waiting on the save learns why it is waiting. The losing branch is
+// swallowed so it can never surface as an unhandled rejection.
+function connectFailure(connecting: Promise<unknown>): Promise<never> {
+  const described = connecting.then(
+    () => { throw new Error("connect() resolved before persist() was called"); },
+    (error: unknown) => { throw new Error(`connect() failed before persist() was called: ${describeError(error)}`); },
+  );
+  described.catch(() => undefined);
+  return described;
+}
+
 describe("Tailscale interactive device enrollment", () => {
   let dir: string;
   let manager: ReturnType<typeof createTailscaleNetworkManager>;
@@ -52,7 +101,7 @@ if (args[1] === 'up') {
     const authorized = vi.fn().mockResolvedValue(undefined);
     const input = { identity: "company:secret", credential, persist: async (value: string) => { credential = value; },
       login: { expiresAt: Date.now() + 60_000, onAuthorized: authorized, onFailure: vi.fn() } };
-    const socket = await manager.connect(input);
+    const socket = await within(manager.connect(input), CONNECT_BUDGET_MS, `connect() for ${input.identity}`);
     expect(await manager.loginStatus(input.identity)).toEqual({ status: "authorizing", authorizationUrl: "https://login.tailscale.com/a/fixture" });
     const statePath = path.join(path.dirname(socket), "state");
     const state = JSON.parse(await fs.readFile(statePath, "utf8"));
@@ -61,7 +110,7 @@ if (args[1] === 'up') {
     await publishState(statePath, { ...state, BackendState: "Running", AuthURL: "" });
     await vi.waitFor(() => expect(authorized).toHaveBeenCalledOnce());
     await manager.close();
-    const restored = await manager.connect({ identity: input.identity, credential, persist: input.persist });
+    const restored = await within(manager.connect({ identity: input.identity, credential, persist: input.persist }), CONNECT_BUDGET_MS, `connect() for ${input.identity}`);
     expect(JSON.parse(await fs.readFile(path.join(path.dirname(restored), "state"), "utf8")).MachineKey).toBe(state.MachineKey);
   });
 
@@ -69,7 +118,7 @@ if (args[1] === 'up') {
     const authorized = vi.fn();
     const input = { identity: "awaiting-approval", credential: emptyState, persist: vi.fn(),
       login: { expiresAt: Date.now() + 60_000, onAuthorized: authorized, onFailure: vi.fn() } };
-    const socket = await manager.connect(input);
+    const socket = await within(manager.connect(input), CONNECT_BUDGET_MS, `connect() for ${input.identity}`);
     const statePath = path.join(path.dirname(socket), "state");
     await publishState(statePath, { BackendState: "NeedsMachineAuth" });
     expect(await manager.loginStatus(input.identity)).toEqual({ status: "needs_approval" });
@@ -83,8 +132,8 @@ if (args[1] === 'up') {
   it("stops an expired sign-in without accepting late consent", async () => {
     const authorized = vi.fn();
     const failure = vi.fn().mockResolvedValue(undefined);
-    const socket = await manager.connect({ identity: "expires", credential: emptyState, persist: vi.fn(),
-      login: { expiresAt: Date.now() + 1200, onAuthorized: authorized, onFailure: failure } });
+    const socket = await within(manager.connect({ identity: "expires", credential: emptyState, persist: vi.fn(),
+      login: { expiresAt: Date.now() + 1200, onAuthorized: authorized, onFailure: failure } }), CONNECT_BUDGET_MS, "connect() for expires");
     await vi.waitFor(() => expect(failure).toHaveBeenCalledOnce(), { timeout: 4000 });
     await vi.waitFor(async () => expect(await manager.loginStatus("expires")).toBeNull());
     expect(authorized).not.toHaveBeenCalled();
@@ -100,7 +149,12 @@ if (args[1] === 'up') {
       login: { expiresAt: Date.now() + 60_000, onAuthorized: vi.fn(), onFailure: vi.fn() } });
     const settled = connecting.catch(() => undefined);
     try {
-      await entered;
+      // `persist()` only runs on the success path of `start()`.  A connect
+      // that fails first leaves `entered` pending forever, and the case then
+      // burns the whole vitest budget and reports "Test timed out in
+      // 90000ms" instead of the failure that actually happened.  Race the
+      // save against the connect so the case fails fast with the real cause.
+      await within(Promise.race([entered, connectFailure(connecting)]), CONNECT_BUDGET_MS, "persist() was not called");
       await manager.disconnect("deleted-secret", { discardState: true });
       await expect(connecting).rejects.toThrow("Tailscale");
       expect(await manager.loginStatus("deleted-secret")).toBeNull();
