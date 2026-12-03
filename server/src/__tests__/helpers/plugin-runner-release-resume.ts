@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { and, eq } from "drizzle-orm";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
-import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi, type TestContext } from "vitest";
 import { completionContracts, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { environmentTaskOperationSchema, type PluginEnvironmentTaskOperation } from "@paperclipai/plugin-sdk";
 import { readRunnerdArtifactBinding, defaultCapabilityRunnerdBinary,
@@ -84,7 +84,15 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
       https.globalAgent.destroy(); https.globalAgent = oldAgent; setDefaultCACertificates(oldCAs);
     });
     const nativeIt = process.platform === "win32" ? it.skip : realProcessIt;
-    nativeIt.for(cases)("completes %s runs through a retained %s process", { timeout: 60_000 }, async ([harness, mode], context) => {
+    // The cancellation cases stop a retained Runner through the legacy path: the
+    // Core issues no plugin stop task for them, so the case can only observe the
+    // Runner's exit as a side effect of the cancellation. Under the lane's
+    // file-parallel concurrency that observation outgrew the 60s budget
+    // (OOP-8947), so the cancellation cases carry a budget that matches their
+    // measured cost while every other case keeps the 60s one.
+    const caseTimeoutMs = 60_000;
+    const cancellationCaseTimeoutMs = 120_000;
+    const runReleaseResumeCase = async ([harness, mode]: (typeof cases)[number], context: TestContext) => {
     if (harness === "claude" && !existsSync(fakeAcpxSidecar)) context.skip();
     const thisCase: { teardown?: () => Promise<void> } = {};
     currentCase = thisCase;
@@ -370,6 +378,10 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
           expect(await pendingFollowup.catch(error => error)).toBeInstanceOf(Error);
           await stopping.catch(() => undefined);
           expect(completes).toBeGreaterThan(0);
+          // The legacy cancellation path has no Core-triggered stop to observe, so
+          // the Runner's exit only becomes visible as a side effect of the
+          // cancellation. Wait for it instead of asserting on the race.
+          if (!qualifiedCancellation) await waitForCondition("legacy native stop", () => handle!.isExitConfirmed?.() === true);
           expect(handle!.isExitConfirmed!()).toBe(true);
           expect((await readFile(calls, "utf8")).split(/\r?\n/).filter(method => method === "turn/start")).toHaveLength(1);
           expect((await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, runB)))).toHaveLength(0);
@@ -434,6 +446,19 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
       releaseClaimReply();
       await pendingFollowup?.catch(() => undefined);
     }
-  });
+    };
+    // Register the cancellation cases in place so the suite's case order does not
+    // change, and give them the budget their measured cost needs.
+    const cancellationStart = cases.findIndex(([, mode]) => mode.includes("cancellation"));
+    const cancellationEnd = cases.findLastIndex(([, mode]) => mode.includes("cancellation"));
+    const segments: Array<{ selected: (typeof cases)[number][]; timeout: number }> = cancellationStart < 0
+      ? [{ selected: cases, timeout: caseTimeoutMs }]
+      : [{ selected: cases.slice(0, cancellationStart), timeout: caseTimeoutMs },
+        { selected: cases.slice(cancellationStart, cancellationEnd + 1), timeout: cancellationCaseTimeoutMs },
+        { selected: cases.slice(cancellationEnd + 1), timeout: caseTimeoutMs }];
+    for (const segment of segments) {
+      if (!segment.selected.length) continue;
+      nativeIt.for(segment.selected)("completes %s runs through a retained %s process", { timeout: segment.timeout }, runReleaseResumeCase);
+    }
   });
 }
