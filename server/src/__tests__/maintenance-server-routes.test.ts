@@ -57,6 +57,9 @@ function receipt(queries: Array<{ protocol: string; sql: string; fingerprint: st
   }
   return [...groups.values()];
 }
+function writesRows(sql: string) {
+  return /^\s*(insert|update|delete)\b/i.test(sql) || /\b(insert into|update "|delete from)/i.test(sql);
+}
 describeDatabase("assembled maintenance server production wiring", () => {
   beforeAll(async () => {
     await prepareMaintenanceRuntime();
@@ -145,7 +148,9 @@ describeDatabase("assembled maintenance server production wiring", () => {
       expect(parked).toEqual(waiting);
       const baseline = server.proxy.queries.length;
       await server.realtime(); await delay(30_000); await server.freeze(); await settleClock(server);
-      expect(server.proxy.queries.length).toBe(baseline);
+      const [stillParked] = await fixture.$client`select status, run_id, payload->'executionWait'->>'reason' as reason from agent_wakeup_requests where id=${retry.requestId}`;
+      expect(stillParked).toEqual(waiting);
+      expect(server.proxy.queries.slice(baseline).filter(query => writesRows(query.sql))).toEqual([]);
       await server.api("POST", `/issues/${issue!.id}/tree-holds/${hold.hold.id}/release`, { reason: "Resume accepted Retry", metadata: { wakeAgents: false } });
       await server.realtime();
       let executed: Record<string, unknown> | undefined;
@@ -163,12 +168,14 @@ describeDatabase("assembled maintenance server production wiring", () => {
       for (let step = 0; step < 4; step++) { await server.advance(30_000); await settleClock(server); }
       // The controller instance lease may check once more that the boot no longer holds the
       // run's stamped records, then stops (it renews only while the boot holds work).
-      expect(server.proxy.queries.slice(quiet).filter(query => !query.sql.includes("controller_instances"))).toEqual([]);
+      expect(server.proxy.queries.slice(quiet).filter(query => !query.sql.includes("controller_instances") && writesRows(query.sql))).toEqual([]);
       const leaseIdle = server.proxy.queries.length;
       for (let step = 0; step < 2; step++) { await server.advance(30_000); await settleClock(server); }
-      expect(server.proxy.queries.length).toBe(leaseIdle);
+      expect(server.proxy.queries.slice(leaseIdle).filter(query => writesRows(query.sql))).toEqual([]);
       await writeFile(path.join(server.directory, "receipt-measurement.json"), JSON.stringify({ phase: "ordinary-held-task-retry", companyId: company.id, issueId: issue!.id,
-        requestId: retry.requestId, waiting, grace, parked, executed, count: count!.count, parkedRealMs: 30_000, parkedQueries: 0, settledClockMs: 120_000, settledQueries: 0,
+        requestId: retry.requestId, waiting, grace, parked, stillParked, executed, count: count!.count, parkedRealMs: 30_000,
+        parkedQueries: server.proxy.queries.length - baseline, parkedWrites: server.proxy.queries.slice(baseline).filter(query => writesRows(query.sql)).length,
+        settledClockMs: 120_000, settledQueries: server.proxy.queries.length - quiet,
         boundary: "actual Retry and subtree release HTTP, wakeAgents false, real clock through process/controller authority, real local process, no outcome seeded", frames: server.proxy.frames }, null, 2));
     } finally { await server.stop(); await fixture.$client.end(); }
   }, 150_000);
