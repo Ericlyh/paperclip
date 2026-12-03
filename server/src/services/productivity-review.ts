@@ -21,6 +21,7 @@ import {
   withRecoveryModelProfileHint,
 } from "./recovery/model-profile-hint.js";
 import { RECOVERY_ORIGIN_KINDS } from "./recovery/origins.js";
+import { PROVIDER_QUOTA_ERROR_CODES, PROVIDER_QUOTA_ERROR_RE } from "./recovery/service.js";
 
 export const PRODUCTIVITY_REVIEW_ORIGIN_KIND = RECOVERY_ORIGIN_KINDS.issueProductivityReview;
 export const DEFAULT_PRODUCTIVITY_REVIEW_NO_COMMENT_STREAK_RUNS = 10;
@@ -59,8 +60,22 @@ type ProductivityRunSample = Pick<
   | "startedAt"
   | "nextAction"
   | "usageJson"
+  | "error"
+  | "errorCode"
 >;
 type ProductivityReviewTrigger = "no_comment_streak" | "long_active_duration" | "high_churn";
+
+// A run killed by a provider-quota refusal (the MiniMax token-plan refusal,
+// HTTP 429 / code 2056) dies at the provider's first turn, so it never had the
+// chance to post a run-linked comment. Scoring it as inactivity turned a
+// quota window into a stream of false-positive review cards (OOP-8939).
+// The heartbeat and recovery services classify the same failure with the same
+// constants -- share them so the classifiers cannot drift apart.
+function isProviderQuotaRun(run: Pick<ProductivityRunSample, "error" | "errorCode">): boolean {
+  return (
+    PROVIDER_QUOTA_ERROR_CODES.has(run.errorCode ?? "") && PROVIDER_QUOTA_ERROR_RE.test(run.error ?? "")
+  );
+}
 
 type ProductivityReviewThresholds = {
   noCommentStreakRuns: number;
@@ -472,6 +487,8 @@ export function productivityReviewService(db: Db, deps?: { enqueueWakeup?: Enque
         startedAt: heartbeatRuns.startedAt,
         nextAction: heartbeatRuns.nextAction,
         usageJson: heartbeatRuns.usageJson,
+        error: heartbeatRuns.error,
+        errorCode: heartbeatRuns.errorCode,
       })
       .from(heartbeatRuns)
       .where(
@@ -507,6 +524,10 @@ export function productivityReviewService(db: Db, deps?: { enqueueWakeup?: Enque
     );
     let noCommentStreak = 0;
     for (const run of terminalRuns) {
+      // A quota-killed run never got the chance to comment, so it is not
+      // evidence of inactivity: it neither extends the streak nor counts as a
+      // commenting run. The streak counts only runs that could have commented.
+      if (isProviderQuotaRun(run)) continue;
       if (commentRunIds.has(run.id)) break;
       noCommentStreak += 1;
     }

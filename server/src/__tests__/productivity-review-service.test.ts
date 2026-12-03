@@ -121,16 +121,22 @@ describeEmbeddedPostgres("productivity review service", () => {
     count: number;
     now: Date;
     withRunComments?: boolean;
+    status?: "succeeded" | "failed";
+    error?: string | null;
+    errorCode?: string | null;
+    spacingMs?: number;
   }) {
     const runs: Array<typeof heartbeatRuns.$inferInsert> = [];
     for (let index = 0; index < input.count; index += 1) {
       const runId = randomUUID();
-      const createdAt = new Date(input.now.getTime() - index * 60_000);
+      const createdAt = new Date(input.now.getTime() - index * (input.spacingMs ?? 60_000));
       runs.push({
         id: runId,
         companyId: input.companyId,
         agentId: input.agentId,
-        status: "succeeded",
+        status: input.status ?? "succeeded",
+        error: input.error ?? null,
+        errorCode: input.errorCode ?? null,
         invocationSource: "assignment",
         triggerDetail: "system",
         startedAt: createdAt,
@@ -209,6 +215,104 @@ describeEmbeddedPostgres("productivity review service", () => {
     expect(reviews[0]?.description).toContain("No-comment completed-run streak: 10");
 
     expect(await listRefreshComments(reviews[0]!.id)).toHaveLength(0);
+  });
+
+  // The MiniMax token-plan refusal (HTTP 429, code 2056) kills the run at the
+  // provider's first turn, so the run never had the chance to post a
+  // run-linked comment. Scoring it as inactivity turned a provider-quota
+  // window into a stream of false-positive review cards (OOP-8939).
+  const QUOTA_RUN_ERROR =
+    "Internal error: API Error: Request rejected (429) · Token Plan usage limit reached: Upgrade your Token Plan or purchase Credits for more usage. (2056)";
+  // The same error code with a different text: a genuine provider-side failure
+  // that is NOT a quota refusal, so the streak still has to count it.
+  const ORDINARY_FAILURE_ERROR = "Internal error: Server error mid-response";
+  // 15 minutes apart, so the runs stay under the high-churn arm (10 runs in the
+  // last hour) and the no-comment streak is the only trigger under test.
+  const RUN_SPACING_MS = 15 * 60_000;
+
+  it("does not raise a no-comment review for a streak of provider-quota-killed runs", async () => {
+    const now = new Date("2026-04-28T12:00:00.000Z");
+    const seeded = await seedAssignedIssue();
+    await insertRuns({
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
+      issueId: seeded.issueId,
+      count: 12,
+      now,
+      status: "failed",
+      error: QUOTA_RUN_ERROR,
+      errorCode: "acpx_turn_failed",
+      spacingMs: RUN_SPACING_MS,
+    });
+
+    const service = productivityReviewService(db);
+    const result = await service.reconcileProductivityReviews({ now, companyId: seeded.companyId });
+
+    expect(result.created).toBe(0);
+    expect(await listProductivityReviews(seeded.companyId)).toHaveLength(0);
+  });
+
+  it("still raises a no-comment review for the same number of ordinary failed runs", async () => {
+    const now = new Date("2026-04-28T12:00:00.000Z");
+    const seeded = await seedAssignedIssue();
+    await insertRuns({
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
+      issueId: seeded.issueId,
+      count: 12,
+      now,
+      status: "failed",
+      error: ORDINARY_FAILURE_ERROR,
+      errorCode: "acpx_turn_failed",
+      spacingMs: RUN_SPACING_MS,
+    });
+
+    const service = productivityReviewService(db);
+    const result = await service.reconcileProductivityReviews({ now, companyId: seeded.companyId });
+
+    expect(result.created).toBe(1);
+    const reviews = await listProductivityReviews(seeded.companyId);
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]?.description).toContain("Primary trigger: `no_comment_streak`");
+    expect(reviews[0]?.description).toContain("No-comment completed-run streak: 12");
+  });
+
+  it("counts only the runs that could have commented when quota-killed runs are interleaved", async () => {
+    const now = new Date("2026-04-28T12:00:00.000Z");
+    const seeded = await seedAssignedIssue();
+    // Five quota-killed runs on top, ten ordinary failed runs below: the
+    // streak must be 10, not 15.
+    await insertRuns({
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
+      issueId: seeded.issueId,
+      count: 5,
+      now,
+      status: "failed",
+      error: QUOTA_RUN_ERROR,
+      errorCode: "acpx_turn_failed",
+      spacingMs: RUN_SPACING_MS,
+    });
+    await insertRuns({
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
+      issueId: seeded.issueId,
+      count: 10,
+      now: new Date(now.getTime() - 75 * 60_000),
+      status: "failed",
+      error: ORDINARY_FAILURE_ERROR,
+      errorCode: "acpx_turn_failed",
+      spacingMs: RUN_SPACING_MS,
+    });
+
+    const service = productivityReviewService(db);
+    const result = await service.reconcileProductivityReviews({ now, companyId: seeded.companyId });
+
+    expect(result.created).toBe(1);
+    const reviews = await listProductivityReviews(seeded.companyId);
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]?.description).toContain("Primary trigger: `no_comment_streak`");
+    expect(reviews[0]?.description).toContain("No-comment completed-run streak: 10");
   });
 
   it("refreshes open productivity reviews only once per interval and caps refresh comments", async () => {
