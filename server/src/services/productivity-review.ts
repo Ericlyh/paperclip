@@ -615,8 +615,23 @@ export function productivityReviewService(db: Db, deps?: { enqueueWakeup?: Enque
       }
     }
 
+    // The long-active arm measures card age, so a card parked on a
+    // provider-quota refusal read as an inactive agent: the provider rejected
+    // every turn before the agent could do any work. A card whose every
+    // agent attempt was quota-killed was refused, not idle, and the arm must
+    // not fire for it (OOP-8961).
+    //
+    // Runs that never dispatched -- a scheduled retry suppressed because the
+    // issue reached a terminal status -- are bookkeeping, not agent attempts.
+    // They say nothing about whether the agent got a chance to work, so they
+    // are excluded rather than counted as evidence against the card.
+    const agentAttempts = terminalRuns.filter((run) => run.startedAt !== null);
+    const quotaRefusedCard =
+      agentAttempts.length > 0 && agentAttempts.every((run) => isProviderQuotaRun(run));
+
     const noComment = noCommentStreak >= thresholds.noCommentStreakRuns;
-    const longActive = elapsedMs !== null && elapsedMs >= thresholds.longActiveMs;
+    const longActive =
+      !quotaRefusedCard && elapsedMs !== null && elapsedMs >= thresholds.longActiveMs;
     const highChurn =
       runCountLastHour >= thresholds.highChurnHourly ||
       assigneeRunCommentCountLastHour >= thresholds.highChurnHourly ||

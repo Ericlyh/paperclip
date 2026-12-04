@@ -121,10 +121,14 @@ describeEmbeddedPostgres("productivity review service", () => {
     count: number;
     now: Date;
     withRunComments?: boolean;
-    status?: "succeeded" | "failed";
+    status?: "succeeded" | "failed" | "cancelled";
     error?: string | null;
     errorCode?: string | null;
     spacingMs?: number;
+    // A run that never dispatched (a scheduled retry suppressed because the
+    // issue reached a terminal status) has no startedAt. The long-active arm
+    // must not count it as an agent attempt.
+    startedAt?: Date | null;
   }) {
     const runs: Array<typeof heartbeatRuns.$inferInsert> = [];
     for (let index = 0; index < input.count; index += 1) {
@@ -139,7 +143,7 @@ describeEmbeddedPostgres("productivity review service", () => {
         errorCode: input.errorCode ?? null,
         invocationSource: "assignment",
         triggerDetail: "system",
-        startedAt: createdAt,
+        startedAt: input.startedAt === undefined ? createdAt : input.startedAt,
         finishedAt: new Date(createdAt.getTime() + 30_000),
         contextSnapshot: { issueId: input.issueId, taskId: input.issueId },
         livenessState: "advanced",
@@ -644,6 +648,152 @@ describeEmbeddedPostgres("productivity review service", () => {
     expect(review?.description).toContain("Primary trigger: `long_active_duration`");
     expect(review?.priority).toBe("medium");
     expect(hold.held).toBe(false);
+  });
+
+  // OOP-8961: the long-active arm measures card age, so a card parked on a
+  // provider-quota refusal read as an inactive agent. The provider rejected
+  // every turn, so the agent never had the chance to work -- the card was
+  // refused, not idle -- and the arm must not fire for it.
+  // 12 runs, 15 minutes apart: 5 in the last hour and 12 in the last 6, so
+  // the churn arm (10/1h, 30/6h) stays out of the way and the long-active
+  // arm is the only trigger under test.
+  it("does not raise a long-active review for a card whose every agent attempt was a provider-quota refusal", async () => {
+    const now = new Date("2026-04-28T12:00:00.000Z");
+    const seeded = await seedAssignedIssue({
+      status: "in_progress",
+      startedAt: new Date(now.getTime() - 7 * 60 * 60 * 1000),
+    });
+    await insertRuns({
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
+      issueId: seeded.issueId,
+      count: 12,
+      now,
+      status: "failed",
+      error: QUOTA_RUN_ERROR,
+      errorCode: "acpx_turn_failed",
+      spacingMs: RUN_SPACING_MS,
+    });
+
+    const service = productivityReviewService(db);
+    const result = await service.reconcileProductivityReviews({ now, companyId: seeded.companyId });
+
+    expect(result.created).toBe(0);
+    expect(await listProductivityReviews(seeded.companyId)).toHaveLength(0);
+  });
+
+  it("does not raise a long-active review when a quota-refused card's last run never dispatched", async () => {
+    // The live incident shape (OOP-8893): 34 quota-killed runs plus a final
+    // scheduled retry that was suppressed because the issue reached a terminal
+    // status. That cancelled run never dispatched the agent, so it is not an
+    // agent attempt and must not read as evidence that the agent worked.
+    const now = new Date("2026-04-28T12:00:00.000Z");
+    const seeded = await seedAssignedIssue({
+      status: "in_progress",
+      startedAt: new Date(now.getTime() - 7 * 60 * 60 * 1000),
+    });
+    await insertRuns({
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
+      issueId: seeded.issueId,
+      count: 12,
+      now: new Date(now.getTime() - 60_000),
+      status: "failed",
+      error: QUOTA_RUN_ERROR,
+      errorCode: "acpx_turn_failed",
+      spacingMs: RUN_SPACING_MS,
+    });
+    await insertRuns({
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
+      issueId: seeded.issueId,
+      count: 1,
+      now,
+      status: "cancelled",
+      error: "Cancelled because issue reached terminal status (done) before the queued run could start",
+      errorCode: "issue_terminal_status",
+      startedAt: null,
+    });
+
+    const service = productivityReviewService(db);
+    const result = await service.reconcileProductivityReviews({ now, companyId: seeded.companyId });
+
+    expect(result.created).toBe(0);
+    expect(await listProductivityReviews(seeded.companyId)).toHaveLength(0);
+  });
+
+  it("still raises a long-active review for a card whose runs were ordinary failures", async () => {
+    // The arm is not weakened: the same aged card, with agent attempts that
+    // were NOT provider refusals, still raises the review. The runs carry
+    // run-linked comments so the no-comment-streak arm stays out of the way
+    // and the assertion proves the long-active arm itself fired.
+    const now = new Date("2026-04-28T12:00:00.000Z");
+    const seeded = await seedAssignedIssue({
+      status: "in_progress",
+      startedAt: new Date(now.getTime() - 7 * 60 * 60 * 1000),
+    });
+    await insertRuns({
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
+      issueId: seeded.issueId,
+      count: 12,
+      now,
+      status: "failed",
+      error: ORDINARY_FAILURE_ERROR,
+      errorCode: "acpx_turn_failed",
+      spacingMs: RUN_SPACING_MS,
+      withRunComments: true,
+    });
+
+    const service = productivityReviewService(db);
+    const result = await service.reconcileProductivityReviews({ now, companyId: seeded.companyId });
+
+    expect(result.created).toBe(1);
+    const [review] = await listProductivityReviews(seeded.companyId);
+    expect(review?.description).toContain("Primary trigger: `long_active_duration`");
+    expect(review?.priority).toBe("medium");
+  });
+
+  it("still raises a long-active review when quota-killed runs are mixed with ordinary failures", async () => {
+    // Mixed case: the card was refused for part of its life and idle for the
+    // rest. The ordinary failures are real agent attempts, so the card was
+    // never purely refused and the arm still fires. The ordinary runs sit on
+    // top (most recent) so the arm cannot be suppressed by looking only at
+    // the tail of the run history.
+    const now = new Date("2026-04-28T12:00:00.000Z");
+    const seeded = await seedAssignedIssue({
+      status: "in_progress",
+      startedAt: new Date(now.getTime() - 7 * 60 * 60 * 1000),
+    });
+    await insertRuns({
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
+      issueId: seeded.issueId,
+      count: 3,
+      now,
+      status: "failed",
+      error: ORDINARY_FAILURE_ERROR,
+      errorCode: "acpx_turn_failed",
+      spacingMs: RUN_SPACING_MS,
+    });
+    await insertRuns({
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
+      issueId: seeded.issueId,
+      count: 12,
+      now: new Date(now.getTime() - 45 * 60_000),
+      status: "failed",
+      error: QUOTA_RUN_ERROR,
+      errorCode: "acpx_turn_failed",
+      spacingMs: RUN_SPACING_MS,
+    });
+
+    const service = productivityReviewService(db);
+    const result = await service.reconcileProductivityReviews({ now, companyId: seeded.companyId });
+
+    expect(result.created).toBe(1);
+    const [review] = await listProductivityReviews(seeded.companyId);
+    expect(review?.description).toContain("Primary trigger: `long_active_duration`");
   });
 
   it("skips a long-active candidate while its assignee is paused and reviews it once unpaused", async () => {
