@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { readHeartbeatRunErrorFamily } from "./heartbeat.ts";
-import { classifyAdapterFailureForRecovery } from "./recovery/service.ts";
+import { readHeartbeatRunErrorFamily } from "../services/heartbeat.ts";
+import { classifyAdapterFailureForRecovery } from "../services/recovery/service.ts";
 
 // The MiniMax token-plan refusal (HTTP 429, code 2056). The adapter reports
 // it under a generic turn-failure code, so both error classifiers have to
@@ -95,6 +95,6 @@ describe("readHeartbeatRunErrorFamily", () => {
       resultJson: TOKEN_PLAN_RESULT_JSON,
     };
     expect(readHeartbeatRunErrorFamily(latestRun)).toBe("provider_quota");
-    expect(classifyAdapterFailureForRecovery(latestRun).kind).toBe("provider_quota");
+    expect(classifyAdapterFailureForRecovery(latestRun)?.kind).toBe("provider_quota");
   });
 });
