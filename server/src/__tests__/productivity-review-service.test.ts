@@ -387,13 +387,31 @@ describeEmbeddedPostgres("productivity review service", () => {
       updatedAt: createdAt,
     });
 
+    // OOP-8967: the shipped 24h resolved-review snooze pre-empts the rolling
+    // creation cap. Both windows are 24h wide and the snooze is consulted
+    // first (before evidence collection), so it always wins and the
+    // `creationCapped` counter is unreachable under default thresholds.
     const result = await productivityReviewService(db).reconcileProductivityReviews({
       now,
       companyId: seeded.companyId,
     });
 
     expect(result.created).toBe(0);
-    expect(result.creationCapped).toBe(1);
+    expect(result.snoozed).toBe(1);
+    expect(await listProductivityReviews(seeded.companyId)).toHaveLength(1);
+
+    // Narrowing the snooze re-exposes the creation cap the snooze hides: the
+    // seeded review is still inside the 24h creation window, so the second
+    // review is refused by the cap rather than by the snooze.
+    const capped = await productivityReviewService(db).reconcileProductivityReviews({
+      now,
+      companyId: seeded.companyId,
+      thresholds: { resolvedSnoozeMs: 60 * 60 * 1000 },
+    });
+
+    expect(capped.created).toBe(0);
+    expect(capped.snoozed).toBe(0);
+    expect(capped.creationCapped).toBe(1);
     expect(await listProductivityReviews(seeded.companyId)).toHaveLength(1);
   });
 
@@ -504,9 +522,15 @@ describeEmbeddedPostgres("productivity review service", () => {
       count: DEFAULT_PRODUCTIVITY_REVIEW_NO_COMMENT_STREAK_RUNS,
       now,
     });
+    // The middle review carries the newest `updatedAt` while sitting in the
+    // middle by `createdAt`, so ordering the no-action windows by update time
+    // would pick a different review than ordering them by creation time — that
+    // difference is what this test pins down. Its `updatedAt` stays outside
+    // the 24h resolved-review snooze window so the snooze does not pre-empt
+    // the no-action counter this test asserts (OOP-8967).
     const reviewWindows = [
       { hoursAgo: 96, updatedAt: new Date(now.getTime() - 95 * 60 * 60 * 1000) },
-      { hoursAgo: 72, updatedAt: new Date(now.getTime() - 7 * 60 * 60 * 1000) },
+      { hoursAgo: 72, updatedAt: new Date(now.getTime() - 30 * 60 * 60 * 1000) },
       { hoursAgo: 48, updatedAt: new Date(now.getTime() - 47 * 60 * 60 * 1000) },
     ].map((window, index) => {
       const createdAt = new Date(now.getTime() - window.hoursAgo * 60 * 60 * 1000);
@@ -581,12 +605,20 @@ describeEmbeddedPostgres("productivity review service", () => {
       }),
     );
 
+    // OOP-8967: a cancelled review inside the 24h snooze window suppresses a
+    // fresh review before the creation cap is ever consulted, so the snooze is
+    // narrowed here to isolate the counter this test names. The cancelled
+    // reviews stay inside the 24h *creation* window, which is what makes
+    // `creationCapped === 0` meaningful: if cancelled reviews were counted
+    // toward the cap, the cap would fire and no review would be created.
     const result = await productivityReviewService(db).reconcileProductivityReviews({
       now,
       companyId: seeded.companyId,
+      thresholds: { resolvedSnoozeMs: 60 * 60 * 1000 },
     });
 
     expect(result.created).toBe(1);
+    expect(result.snoozed).toBe(0);
     expect(result.creationCapped).toBe(0);
     expect(await listProductivityReviews(seeded.companyId)).toHaveLength(4);
   });
