@@ -61,10 +61,10 @@ export function createTailscaleNetworkManager(commands: { cli?: string; daemon?:
       if (connection.closed) throw new Error("Tailscale stopped");
       connection.credential = credential;
       return start({ ...input, credential }, connection);
-    })().catch(async () => {
+    })().catch(async (error: unknown) => {
       await connection.close().catch(() => undefined);
       if (connections.get(input.identity) === connection) connections.delete(input.identity);
-      throw new Error("Tailscale could not connect. Reconnect Tailscale and check its access policy.");
+      throw new Error("Tailscale could not connect. Reconnect Tailscale and check its access policy.", { cause: error });
     });
     return connection.ready;
   }
