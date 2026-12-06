@@ -102,6 +102,7 @@ vi.mock("../adapters/index.ts", async () => {
 import {
   INTERACTION_CONTINUATION_INFRA_RETRY_REASON,
   INTERACTION_CONTINUATION_INFRA_WAKE_REASON,
+  ROUTINE_EXECUTION_SLOT_PARK_ACTION,
   heartbeatService,
   redactDetectedSuccessfulRunProgressSummaryForBoard,
   redactSuccessfulRunHandoffEvidence,
@@ -1370,6 +1371,231 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     );
     // Terminal run cleanup releases the checkout lock so future checkout 409s only mean a live owner exists.
     expect(checkoutReleasedIssue?.checkoutRunId).toBeNull();
+  });
+
+  it("retries a run that died before spawning and reports the recorded setup failure", async () => {
+    // OOP-9107: the run never got as far as spawning, so it has no pid, no
+    // process group and no usage record. The claim-time failure recorded on
+    // the run is the real cause — the reaper must report it instead of
+    // "the server may have restarted", and the one-shot retry must still
+    // fire. The old rule required a pid or a group, so these runs were
+    // never retried at all.
+    const { agentId, runId } = await seedRunFixture({
+      agentStatus: "idle",
+      processPid: null,
+      processGroupId: null,
+      runErrorCode: "setup_failed",
+      runError: 'duplicate key value violates unique constraint "issues_open_routine_execution_uq"',
+    });
+
+    const heartbeat = heartbeatService(db);
+    const result = await heartbeat.reapOrphanedRuns();
+    expect(result.reaped).toBe(1);
+    expect(result.runIds).toEqual([runId]);
+
+    const runs = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.agentId, agentId));
+    const failedRun = runs.find((row) => row.id === runId);
+    const retryRuns = runs.filter((row) => row.retryOfRunId === runId);
+
+    expect(failedRun?.status).toBe("failed");
+    expect(failedRun?.error).toContain("Run never started");
+    expect(failedRun?.error).toContain("issues_open_routine_execution_uq");
+    expect(failedRun?.error).not.toContain("server may have restarted");
+    expect(failedRun?.error).toContain("retrying once");
+    expect(retryRuns).toHaveLength(1);
+    expect(retryRuns[0]?.processLossRetryCount).toBe(1);
+    // The retry is the process-loss retry, not the continuation-recovery run
+    // the terminal cleanup always queues for an issue left in flight.
+    expect(
+      (retryRuns[0]?.contextSnapshot as Record<string, unknown> | null)?.wakeReason,
+    ).toBe("process_lost_retry");
+  });
+
+  it("does not process-loss-retry a stale run with no pid that recorded no failure", async () => {
+    // The narrow half of the OOP-9107 rule. A stale `running` row with no
+    // pid is also what an adopted or in-process adapter looks like, so only
+    // a run that recorded why it died counts as never having started. This
+    // one keeps the old message and gets no process-loss retry.
+    //
+    // The terminal cleanup still queues its own continuation-recovery run
+    // for the issue left in flight (wakeReason "issue_continuation_needed"),
+    // so the assertion is scoped to the process-loss retry specifically.
+    const { agentId, runId } = await seedRunFixture({
+      agentStatus: "idle",
+      processPid: null,
+      processGroupId: null,
+      runErrorCode: null,
+      runError: null,
+    });
+
+    const heartbeat = heartbeatService(db);
+    const result = await heartbeat.reapOrphanedRuns();
+    expect(result.reaped).toBe(1);
+
+    const runs = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.agentId, agentId));
+    const failedRun = runs.find((row) => row.id === runId);
+    const processLossRetries = runs.filter(
+      (row) => (row.contextSnapshot as Record<string, unknown> | null)?.wakeReason === "process_lost_retry",
+    );
+    expect(processLossRetries).toHaveLength(0);
+    expect(failedRun?.error).toContain("Process lost -- server may have restarted");
+  });
+
+  it("parks a routine fire whose execution slot is held by an earlier still-open fire", async () => {
+    // OOP-9107: `issues_open_routine_execution_uq` is keyed on
+    // (company, origin_kind, origin_id, origin_fingerprint), and the
+    // fingerprint is a function of the dispatch configuration, so every fire
+    // of one routine shares it. While an earlier fire's execution issue is
+    // open and bound to a run it owns the slot, and the later fire cannot
+    // bind its own run — the claim died with a 23505 before the adapter
+    // spawned. The later fire must be parked, not killed (OOP-9069 held the
+    // slot for 44h and starved the next two fires).
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    const wakeupRequestId = randomUUID();
+    const holderRunId = randomUUID();
+    const holderIssueId = randomUUID();
+    const newcomerIssueId = randomUUID();
+    const routineId = randomUUID();
+    const dispatchFingerprint = "oop9107-shared-dispatch-fingerprint";
+    const now = new Date("2026-03-19T00:00:00.000Z");
+    const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix,
+      defaultResponsibleUserId: "responsible-user",
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "RoutineCoder",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 2 } },
+      permissions: {},
+    });
+
+    // The holder is an earlier fire whose run is already terminal but whose
+    // execution issue was never closed, so it still occupies the index slot.
+    await db.insert(heartbeatRuns).values({
+      id: holderRunId,
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      triggerDetail: "routine",
+      status: "failed",
+      contextSnapshot: { issueId: holderIssueId, wakeReason: "routine_fired" },
+      error: "the earlier fire failed and left its execution issue open",
+      errorCode: "adapter_failed",
+      startedAt: now,
+      finishedAt: now,
+      updatedAt: now,
+      createdAt: now,
+    });
+
+    // The wakeup request goes in before the run: `heartbeat_runs
+    // .wakeup_request_id` is a foreign key onto it. The run goes in before
+    // the issues: `issues.checkout_run_id` is a foreign key onto it.
+    await db.insert(agentWakeupRequests).values({
+      id: wakeupRequestId,
+      companyId,
+      agentId,
+      source: "automation",
+      triggerDetail: "routine",
+      reason: "issue_assigned",
+      payload: { issueId: newcomerIssueId },
+      status: "queued",
+      runId,
+      requestedAt: now,
+      updatedAt: now,
+    });
+
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      triggerDetail: "routine",
+      status: "queued",
+      wakeupRequestId,
+      contextSnapshot: {
+        issueId: newcomerIssueId,
+        taskId: newcomerIssueId,
+        wakeReason: "routine_fired",
+      },
+      updatedAt: now,
+      createdAt: now,
+    });
+
+    await db.insert(issues).values([
+      {
+        id: holderIssueId,
+        companyId,
+        title: "Earlier fire of the routine",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: agentId,
+        checkoutRunId: holderRunId,
+        executionRunId: holderRunId,
+        responsibleUserId: "responsible-user",
+        issueNumber: 1,
+        identifier: `${issuePrefix}-1`,
+        originKind: "routine_execution",
+        originId: routineId,
+        originFingerprint: dispatchFingerprint,
+      },
+      {
+        id: newcomerIssueId,
+        companyId,
+        title: "Later fire of the routine",
+        status: "todo",
+        priority: "medium",
+        assigneeAgentId: agentId,
+        checkoutRunId: runId,
+        executionRunId: null,
+        responsibleUserId: "responsible-user",
+        issueNumber: 2,
+        identifier: `${issuePrefix}-2`,
+        originKind: "routine_execution",
+        originId: routineId,
+        originFingerprint: dispatchFingerprint,
+      },
+    ]);
+
+    const heartbeat = heartbeatService(db);
+    mockAdapterExecute.mockClear();
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+
+    const runs = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.agentId, agentId));
+    const newcomerRun = runs.find((row) => row.id === runId);
+    expect(newcomerRun?.status).toBe("queued");
+    expect(newcomerRun?.nextAction).toBe(ROUTINE_EXECUTION_SLOT_PARK_ACTION);
+    // The adapter must not have run: the fire is waiting for the slot.
+    expect(mockAdapterExecute).not.toHaveBeenCalled();
+    // The wake goes back to the queue so the scheduler retries the fire
+    // once the holder's issue reaches a terminal status.
+    const wake = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, wakeupRequestId));
+    expect(wake[0]?.status).toBe("queued");
   });
 
   it("restores one lost monitor dispatch before escalating a second process loss", async () => {

@@ -3,7 +3,7 @@ import path from "node:path";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   AGENT_DEFAULT_MAX_CONCURRENT_RUNS,
@@ -82,6 +82,7 @@ import {
 // git-credentials module became its canonical home; existing importers keep working.
 export { scrubGitCredentialText };
 import { publishLiveEvent } from "./live-events.js";
+import { isRoutineExecutionUniqueViolation } from "./routine-execution-errors.js";
 import { normalizeResponsibleUserDenialCode } from "./responsible-user-denial-run-outcomes.js";
 import { getRunLogStore, type RunLogHandle } from "./run-log-store.js";
 import { getServerAdapter, listAdapterModelProfiles, runningProcesses } from "../adapters/index.js";
@@ -437,6 +438,9 @@ const MAX_INLINE_WAKE_ISSUE_DESCRIPTION_CHARS = 12_000;
 const MAX_AGENT_SESSION_MESSAGE_CHARS = 12_000;
 const execFile = promisify(execFileCallback);
 const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
+// Marker written to `heartbeat_runs.next_action` while a run waits for the
+// routine's execution slot to be released by an earlier still-open fire.
+export const ROUTINE_EXECUTION_SLOT_PARK_ACTION = "routine_execution_slot_contention";
 const CANCELLABLE_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 const HEARTBEAT_RUN_TERMINAL_STATUSES = ["succeeded", "interrupted", "failed", "cancelled", "timed_out"] as const;
 const UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES = ["failed", "cancelled", "timed_out"] as const;
@@ -6372,6 +6376,8 @@ async function terminateHeartbeatRunProcess(input: {
 function buildProcessLossMessage(run: {
   processPid: number | null;
   processGroupId: number | null;
+  error?: string | null;
+  errorCode?: string | null;
 }, options?: { descendantOnly?: boolean }) {
   if (options?.descendantOnly && run.processGroupId) {
     return `Process lost -- parent pid ${run.processPid ?? "unknown"} exited, but descendant process group ${run.processGroupId} was still alive and was terminated`;
@@ -6381,6 +6387,17 @@ function buildProcessLossMessage(run: {
   }
   if (run.processGroupId) {
     return `Process lost -- process group ${run.processGroupId} is no longer running`;
+  }
+  // No pid and no process group: the run never got as far as spawning a
+  // child, so "the server may have restarted" is the wrong story. The run's
+  // own recorded failure is the real cause (OOP-9107) — a claim-time
+  // Postgres error, a setup crash, a refused spawn.
+  const recordedError = typeof run.error === "string" ? run.error.trim() : "";
+  if (recordedError) {
+    const recordedCode = typeof run.errorCode === "string" ? run.errorCode.trim() : "";
+    return recordedCode
+      ? `Run never started -- ${recordedCode}: ${recordedError}`
+      : `Run never started -- ${recordedError}`;
   }
   return "Process lost -- server may have restarted";
 }
@@ -12662,6 +12679,144 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     return Number(count ?? 0);
   }
 
+  /**
+   * The open issue that currently owns a routine's execution slot, if any.
+   *
+   * `issues_open_routine_execution_uq` is a partial unique index over
+   * (company_id, origin_kind, origin_id, origin_fingerprint). It admits one
+   * open, run-bound issue per routine dispatch. The fingerprint is derived
+   * from the dispatch configuration (payload, project, assignee, revision,
+   * env, title, description) and not from the fire slot, so two fires of one
+   * routine share it — an earlier fire that is still open owns the slot and
+   * blocks every later fire of the same routine.
+   */
+  async function findRoutineExecutionSlotHolder(
+    issueId: string,
+    companyId: string,
+    agentId: string,
+  ) {
+    const claimed = await db
+      .select({
+        originKind: issues.originKind,
+        originId: issues.originId,
+        originFingerprint: issues.originFingerprint,
+        assigneeAgentId: issues.assigneeAgentId,
+      })
+      .from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    // Only a routine execution issue can collide: the index predicate is
+    // `origin_kind = 'routine_execution'`. The execution lock is also only
+    // taken for an issue assigned to the claiming agent.
+    if (!claimed) return null;
+    if (claimed.originKind !== "routine_execution") return null;
+    if (!claimed.originId) return null;
+    if (claimed.assigneeAgentId !== agentId) return null;
+    return db
+      .select({
+        id: issues.id,
+        status: issues.status,
+        executionRunId: issues.executionRunId,
+      })
+      .from(issues)
+      .where(
+        and(
+          eq(issues.companyId, companyId),
+          eq(issues.originKind, "routine_execution"),
+          eq(issues.originId, claimed.originId),
+          eq(issues.originFingerprint, claimed.originFingerprint),
+          ne(issues.id, issueId),
+          isNull(issues.hiddenAt),
+          isNotNull(issues.executionRunId),
+          // The index predicate's status set. `blocked` was removed from it
+          // by migration 0233 — a blocked execution is dead and must not
+          // hold the slot.
+          inArray(issues.status, ["backlog", "todo", "in_progress", "in_review"]),
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+  }
+
+  /**
+   * Park a run whose routine's execution slot is held by an earlier fire.
+   *
+   * The run stays `queued` so the scheduler keeps driving it; once the
+   * holder's issue reaches a terminal status the partial index releases the
+   * slot and the next claim succeeds. The park is recorded once per holder
+   * so an operator can see why the fire has not started, and it is quiet
+   * after that — the scheduler ticks every 30s.
+   */
+  async function parkRunForRoutineExecutionSlot(opts: {
+    run: typeof heartbeatRuns.$inferSelect;
+    holder: { id: string; status: string } | null;
+    revertFromRunning: boolean;
+  }) {
+    const alreadyParked = readNonEmptyString(opts.run.nextAction) === ROUTINE_EXECUTION_SLOT_PARK_ACTION;
+    if (alreadyParked && !opts.revertFromRunning) return null;
+    const now = new Date();
+    const parked = await db
+      .update(heartbeatRuns)
+      .set({
+        status: "queued",
+        startedAt: null,
+        finishedAt: null,
+        error: null,
+        errorCode: null,
+        nextAction: ROUTINE_EXECUTION_SLOT_PARK_ACTION,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(heartbeatRuns.id, opts.run.id),
+          inArray(heartbeatRuns.status, opts.revertFromRunning ? ["queued", "running"] : ["queued"]),
+        ),
+      )
+      .returning()
+      .then((rows) => rows[0] ?? null);
+    if (!parked) return null;
+
+    if (opts.revertFromRunning && parked.wakeupRequestId) {
+      // The claim marked the wake `claimed`; the run never started, so put
+      // the wake back in the queue with it.
+      await setWakeupStatus(parked.wakeupRequestId, "queued", {
+        finishedAt: null,
+        error: null,
+      });
+    }
+
+    if (!alreadyParked) {
+      await appendRunEvent(parked, await nextRunEventSeq(parked.id), {
+        eventType: "lifecycle",
+        stream: "system",
+        level: "warn",
+        message: opts.holder
+          ? `Run parked: the routine's execution slot is held by an earlier still-open fire (${opts.holder.id}, ${opts.holder.status})`
+          : "Run parked: the routine's execution slot is held by an earlier still-open fire",
+        payload: {
+          holderIssueId: opts.holder?.id ?? null,
+          holderStatus: opts.holder?.status ?? null,
+          issueId: readNonEmptyString(parseObject(parked.contextSnapshot).issueId) ?? null,
+        },
+      });
+    }
+
+    publishLiveEvent({
+      companyId: parked.companyId,
+      type: "heartbeat.run.queued",
+      payload: {
+        runId: parked.id,
+        agentId: parked.agentId,
+        invocationSource: parked.invocationSource,
+        triggerDetail: parked.triggerDetail,
+        wakeupRequestId: parked.wakeupRequestId,
+      },
+    });
+
+    return parked;
+  }
+
   async function claimQueuedRun(run: typeof heartbeatRuns.$inferSelect, companyAgents?: AgentOrgRow[]) {
     if (run.status !== "queued") return run;
     const agent = await getAgent(run.agentId);
@@ -12758,12 +12913,38 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       issueContext: issueId ? await getIssueExecutionContext(run.companyId, issueId) : null,
       routineEnvContext: { routineId: null, env: null, responsibleUserId: null },
     });
+
+    // The routine's execution slot is a per-dispatch slot, not a per-fire
+    // slot: `origin_fingerprint` is a function of the dispatch configuration,
+    // so two fires of one routine share it. An earlier fire that is still
+    // open owns the slot and a later fire cannot bind its run to its own
+    // issue — the partial index `issues_open_routine_execution_uq` rejects
+    // it with a 23505 (OOP-9086 / OOP-9107). Park the run instead of
+    // crashing it; the slot is released when the holder's issue reaches a
+    // terminal status, and the scheduler picks the run up again.
+    const slotHolder = issueId
+      ? await findRoutineExecutionSlotHolder(issueId, run.companyId, run.agentId)
+      : null;
+    if (slotHolder) {
+      await parkRunForRoutineExecutionSlot({ run, holder: slotHolder, revertFromRunning: false });
+      return null;
+    }
+
     const claimed = await db
       .update(heartbeatRuns)
       .set({
         status: "running",
         responsibleUserId,
         startedAt: run.startedAt ?? claimedAt,
+        // A run that was parked waiting for the routine's execution slot
+        // carries the park marker in `nextAction`. Now that it is actually
+        // running, the marker is stale: it would otherwise be reported as
+        // "Next action noted: routine_execution_slot_contention" and read as
+        // a live next step by the liveness decision.
+        nextAction:
+          readNonEmptyString(run.nextAction) === ROUTINE_EXECUTION_SLOT_PARK_ACTION
+            ? null
+            : run.nextAction,
         updatedAt: claimedAt,
       })
       .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued")))
@@ -12797,24 +12978,40 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const claimedWakeReason = readNonEmptyString(claimedContext.wakeReason);
     if (claimedIssueId && claimedWakeReason !== "source_scoped_recovery_action") {
       const claimedAgent = await getAgent(claimed.agentId);
-      await db
-        .update(issues)
-        .set({
-          executionRunId: claimed.id,
-          executionAgentNameKey: normalizeAgentNameKey(claimedAgent?.name),
-          executionLockedAt: claimedAt,
-          updatedAt: claimedAt,
-        })
-        .where(
-          and(
-            eq(issues.id, claimedIssueId),
-            eq(issues.companyId, claimed.companyId),
-            // Mention/context runs can touch an issue, but only the current assignee
-            // owns the issue execution lock shown as the active run.
-            eq(issues.assigneeAgentId, claimed.agentId),
-            or(isNull(issues.executionRunId), eq(issues.executionRunId, claimed.id)),
-          ),
+      try {
+        await db
+          .update(issues)
+          .set({
+            executionRunId: claimed.id,
+            executionAgentNameKey: normalizeAgentNameKey(claimedAgent?.name),
+            executionLockedAt: claimedAt,
+            updatedAt: claimedAt,
+          })
+          .where(
+            and(
+              eq(issues.id, claimedIssueId),
+              eq(issues.companyId, claimed.companyId),
+              // Mention/context runs can touch an issue, but only the current assignee
+              // owns the issue execution lock shown as the active run.
+              eq(issues.assigneeAgentId, claimed.agentId),
+              or(isNull(issues.executionRunId), eq(issues.executionRunId, claimed.id)),
+            ),
+          );
+      } catch (error) {
+        // The holder appeared between the pre-check and this update, so the
+        // partial index rejected the write. Park the run instead of letting
+        // the 23505 escape: an escaped error killed the run before it
+        // spawned, and the orphan reaper then mislabelled it "Process lost --
+        // server may have restarted" with no retry (OOP-9107).
+        if (!isRoutineExecutionUniqueViolation(error)) throw error;
+        const holder = await findRoutineExecutionSlotHolder(
+          claimedIssueId,
+          claimed.companyId,
+          claimed.agentId,
         );
+        await parkRunForRoutineExecutionSlot({ run: claimed, holder, revertFromRunning: true });
+        return null;
+      }
     }
 
     return claimed;
@@ -13776,11 +13973,32 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         readNonEmptyString(runContext.wakeReason) === "issue_monitor_due" &&
         monitorNextCheckAt !== undefined &&
         (!monitorNextCheckAt || monitorNextCheckAt.getTime() <= now.getTime());
+      // A run with no pid, no process group and no usage record never got as
+      // far as spawning a child, so the "the process died" branch does not
+      // apply to it. It died during setup (claim-time Postgres error, a
+      // config gap, a refused spawn). The built-in one-shot retry used to
+      // require a pid or a group, so those runs were never retried at all
+      // (OOP-9107).
+      //
+      // The recorded failure is required, not incidental. A stale `running`
+      // row with no pid is also what an adopted, in-process or
+      // already-reaped run looks like; retrying on that shape alone
+      // double-dispatches work that is not actually lost. Only a run that
+      // recorded *why* it died is a run that is known never to have started.
+      const neverSpawned =
+        !run.processPid &&
+        !run.processGroupId &&
+        !run.usageJson &&
+        Boolean(readNonEmptyString(run.error));
       const shouldRetry = (run.processLossRetryCount ?? 0) < 1 && (
         (tracksLocalChild && (!!run.processPid || !!run.processGroupId)) ||
-        monitorDispatchLostWithoutFutureWake
+        monitorDispatchLostWithoutFutureWake ||
+        neverSpawned
       );
-      const baseMessage = buildProcessLossMessage(run, descendantOnlyCleanup ? { descendantOnly: true } : undefined);
+      const baseMessage = buildProcessLossMessage(
+        { ...run, error: run.error ?? null, errorCode: run.errorCode ?? null },
+        descendantOnlyCleanup ? { descendantOnly: true } : undefined,
+      );
       const unmanagedBackgroundTaskEvidence = descendantOnlyCleanup
         ? {
           kind: "orphaned_process_group_cleanup",
@@ -14185,7 +14403,35 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     if (run.status !== "queued" && run.status !== "running") return;
 
     if (run.status === "queued") {
-      const claimed = await claimQueuedRun(run);
+      let claimed: typeof heartbeatRuns.$inferSelect | null = null;
+      try {
+        claimed = await claimQueuedRun(run);
+      } catch (error) {
+        // The claim threw before the adapter ever spawned, so the run has no
+        // pid, no process group and no usage record. Record the real failure
+        // on the run: without it the orphan reaper can only guess, and it
+        // reported "Process lost -- server may have restarted" for a run that
+        // had never started (OOP-9107).
+        const message = redactCurrentUserText(
+          error instanceof Error ? error.message : "Unknown heartbeat run claim failure",
+          await getCurrentUserRedactionOptions(),
+        );
+        logger.error({ err: error, runId: run.id }, "heartbeat run claim failed before spawn");
+        // Record the failure on the run so the orphan reaper can report the
+        // real cause and so the one-shot retry applies to it. Only a run
+        // that already reached `running` needs it: a run still `queued` was
+        // never dispatched, and the scheduler retries it on its own.
+        await db
+          .update(heartbeatRuns)
+          .set({
+            error: message,
+            errorCode: "setup_failed",
+            updatedAt: new Date(),
+          })
+          .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "running")))
+          .catch(() => null);
+        throw error;
+      }
       if (!claimed) {
         // claimQueuedRun can also leave the run queued when dependencies are unresolved.
         return;
