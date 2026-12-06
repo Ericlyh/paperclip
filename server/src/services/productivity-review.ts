@@ -42,6 +42,17 @@ const TERMINAL_RUN_STATUSES = ["succeeded", "interrupted", "failed", "cancelled"
 const ACTIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 const MAX_CANDIDATE_ISSUES = 250;
 const MAX_RUNS_FOR_STREAK = 100;
+// A run whose child process died while the control plane was unreachable is
+// only finalized when the server comes back. The orphan reaper rides the 30s
+// heartbeat scheduler tick with a 5-minute staleness threshold, so a lost run
+// is normally finalized within ~10 minutes of its last output. A much wider
+// gap means the server (or its database) was not there to reap it: the agent
+// was blocked by a platform outage, not idle (OOP-9153).
+export const PRODUCTIVITY_REVIEW_OUTAGE_REAP_GAP_MS = 30 * 60 * 1000;
+// How far back a recorded outage window may reach and still count. An outage
+// older than this cannot be what is holding a card open now.
+const OUTAGE_WINDOW_LOOKBACK_MS = 24 * 60 * 60 * 1000;
+const MAX_OUTAGE_RUNS = 200;
 const MAX_PARENT_WALK_DEPTH = 25;
 export const PRODUCTIVITY_REVIEW_REFRESH_COMMENT_PREFIX = "Productivity review evidence refreshed.";
 
@@ -58,12 +69,15 @@ type ProductivityRunSample = Pick<
   | "livenessState"
   | "createdAt"
   | "startedAt"
+  | "finishedAt"
+  | "lastOutputAt"
   | "nextAction"
   | "usageJson"
   | "error"
   | "errorCode"
 >;
 type ProductivityReviewTrigger = "no_comment_streak" | "long_active_duration" | "high_churn";
+type OutageWindow = { from: Date; to: Date };
 
 // A run killed by a provider-quota refusal (the MiniMax token-plan refusal,
 // HTTP 429 / code 2056) dies at the provider's first turn, so it never had the
@@ -75,6 +89,50 @@ function isProviderQuotaRun(run: Pick<ProductivityRunSample, "error" | "errorCod
   return (
     PROVIDER_QUOTA_ERROR_CODES.has(run.errorCode ?? "") && PROVIDER_QUOTA_ERROR_RE.test(run.error ?? "")
   );
+}
+
+// A run the platform killed rather than the agent: the child process died and
+// the server only noticed much later, because the server (or its database) was
+// not there to reap it. The gap between the run's last output and the moment
+// the server finalized it is the outage window.
+function isOutageKilledRun(
+  run: Pick<ProductivityRunSample, "errorCode" | "startedAt" | "finishedAt" | "lastOutputAt">,
+): boolean {
+  if (run.errorCode !== "process_lost") return false;
+  const finishedAt = coerceDate(run.finishedAt);
+  const lastSignalAt = coerceDate(run.lastOutputAt) ?? coerceDate(run.startedAt);
+  if (!finishedAt || !lastSignalAt) return false;
+  return finishedAt.getTime() - lastSignalAt.getTime() >= PRODUCTIVITY_REVIEW_OUTAGE_REAP_GAP_MS;
+}
+
+function mergeOutageWindows(windows: OutageWindow[]): OutageWindow[] {
+  const sorted = [...windows].sort((a, b) => a.from.getTime() - b.from.getTime());
+  const merged: OutageWindow[] = [];
+  for (const window of sorted) {
+    const previous = merged[merged.length - 1];
+    if (previous && window.from.getTime() <= previous.to.getTime()) {
+      if (window.to.getTime() > previous.to.getTime()) previous.to = window.to;
+      continue;
+    }
+    merged.push({ from: window.from, to: window.to });
+  }
+  return merged;
+}
+
+// The part of the measured episode that overlaps a recorded platform outage.
+// That time was not agent inactivity: the agent could not have worked, so it
+// must not count towards the long-active threshold.
+function outageOverlapMs(windows: OutageWindow[], from: Date | null, to: Date): number {
+  if (!from) return 0;
+  const fromMs = from.getTime();
+  const toMs = to.getTime();
+  let total = 0;
+  for (const window of windows) {
+    const overlapFrom = Math.max(fromMs, window.from.getTime());
+    const overlapTo = Math.min(toMs, window.to.getTime());
+    if (overlapTo > overlapFrom) total += overlapTo - overlapFrom;
+  }
+  return total;
 }
 
 type ProductivityReviewThresholds = {
@@ -105,6 +163,11 @@ type ProductivityReviewEvidence = {
   commentCountLastHour: number;
   commentCountLastSixHours: number;
   elapsedMs: number | null;
+  // The episode length before platform-outage time was removed from it, and
+  // how much of it was removed. Both are reported so a review card can show
+  // that the arm judged the agent's own time, not the outage's.
+  measuredElapsedMs: number | null;
+  outageBlockedMs: number;
   latestRuns: ProductivityRunSample[];
   latestComments: Array<typeof issueComments.$inferSelect>;
   costCents: number;
@@ -468,11 +531,46 @@ export function productivityReviewService(db: Db, deps?: { enqueueWakeup?: Enque
       .then((rows) => rows[0]?.count ?? 0);
   }
 
+  // Platform outages are company-wide: when the control plane was down, no
+  // agent in the company could have worked. The windows are reconstructed
+  // from the run rows the outage left behind -- a lost run that the server
+  // only finalized long after its last output.
+  async function detectOutageWindows(companyId: string, now: Date): Promise<OutageWindow[]> {
+    const rows = await db
+      .select({
+        startedAt: heartbeatRuns.startedAt,
+        finishedAt: heartbeatRuns.finishedAt,
+        lastOutputAt: heartbeatRuns.lastOutputAt,
+        errorCode: heartbeatRuns.errorCode,
+      })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.errorCode, "process_lost"),
+          gte(heartbeatRuns.finishedAt, new Date(now.getTime() - OUTAGE_WINDOW_LOOKBACK_MS)),
+        ),
+      )
+      .orderBy(desc(heartbeatRuns.finishedAt))
+      .limit(MAX_OUTAGE_RUNS);
+
+    const windows: OutageWindow[] = [];
+    for (const row of rows) {
+      if (!isOutageKilledRun(row)) continue;
+      const from = coerceDate(row.lastOutputAt) ?? coerceDate(row.startedAt);
+      const to = coerceDate(row.finishedAt);
+      if (!from || !to) continue;
+      windows.push({ from, to });
+    }
+    return mergeOutageWindows(windows);
+  }
+
   async function collectEvidence(
     sourceIssue: IssueRow,
     sourceAgent: AgentRow,
     thresholds: ProductivityReviewThresholds,
     now: Date,
+    outageWindows: OutageWindow[],
   ): Promise<ProductivityReviewEvidence | null> {
     const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000);
     const sixHoursAgo = new Date(now.getTime() - 6 * 60 * 60 * 1000);
@@ -485,6 +583,8 @@ export function productivityReviewService(db: Db, deps?: { enqueueWakeup?: Enque
         livenessState: heartbeatRuns.livenessState,
         createdAt: heartbeatRuns.createdAt,
         startedAt: heartbeatRuns.startedAt,
+        finishedAt: heartbeatRuns.finishedAt,
+        lastOutputAt: heartbeatRuns.lastOutputAt,
         nextAction: heartbeatRuns.nextAction,
         usageJson: heartbeatRuns.usageJson,
         error: heartbeatRuns.error,
@@ -527,7 +627,10 @@ export function productivityReviewService(db: Db, deps?: { enqueueWakeup?: Enque
       // A quota-killed run never got the chance to comment, so it is not
       // evidence of inactivity: it neither extends the streak nor counts as a
       // commenting run. The streak counts only runs that could have commented.
+      // A run the platform killed during an outage is the same shape: the
+      // agent never got a turn, so it cannot be held against the agent.
       if (isProviderQuotaRun(run)) continue;
+      if (isOutageKilledRun(run)) continue;
       if (commentRunIds.has(run.id)) break;
       noCommentStreak += 1;
     }
@@ -573,46 +676,73 @@ export function productivityReviewService(db: Db, deps?: { enqueueWakeup?: Enque
     const activeRunCount = latestRuns.filter((run) =>
       ACTIVE_RUN_STATUSES.includes(run.status as (typeof ACTIVE_RUN_STATUSES)[number]),
     ).length;
+    // The meaningful "active episode" is the latest run's current state:
+    //   - terminal (succeeded/failed/cancelled/timed_out): the agent is done
+    //     with its turn — elapsedMs = 0.
+    //   - active (queued/running/scheduled_retry): measure from the run's
+    //     startedAt — a hung attempt past the threshold is a real signal.
+    //
     // For routine_execution issues, `issues.startedAt` is set once on the
     // first in_progress transition and never reset per cron tick, so wall-
     // clock elapsed grows toward the full inter-tick gap and trips the
     // long-active threshold by construction for any healthy daily routine.
-    // The meaningful "active episode" is the latest run's current state:
-    //   - terminal (succeeded/failed/cancelled/timed_out): routine is idle
-    //     between scheduled ticks — desired state, elapsedMs = 0.
-    //   - active (queued/running/scheduled_retry): measure from the run's
-    //     startedAt — a hung tick past the threshold is a real signal.
     // Gating on status (rather than only on the run's startedAt) is what
     // fixes the OOP-2420 escape: in production both `issues.startedAt` and
     // `latestRun.startedAt` are written by the same tick-fire transaction
     // and differ by tens of milliseconds, so a startedAt-only check would
     // produce the same elapsedMs as the original `issues.startedAt` path.
+    //
+    // The same rule now applies to every other origin kind (OOP-9153). A
+    // manual card's `issues.startedAt` is the start of the card, not of an
+    // agent's work: measuring card age scored a control-plane outage as
+    // hours of agent inactivity, because the card stayed `in_progress` while
+    // the platform was down and no run could be dispatched.
     let activeStartedAt: Date | null = null;
     let elapsedMs: number | null = null;
     if (sourceIssue.status === "in_progress") {
-      if (sourceIssue.originKind === "routine_execution") {
-        const latestRun = latestRuns[0];
-        if (latestRun) {
-          const runStatus = latestRun.status;
-          if (ACTIVE_RUN_STATUSES.includes(runStatus as (typeof ACTIVE_RUN_STATUSES)[number])) {
-            const runStart = latestRun.startedAt ?? latestRun.createdAt;
-            activeStartedAt = coerceDate(runStart);
-            elapsedMs = activeStartedAt
-              ? Math.max(0, now.getTime() - activeStartedAt.getTime())
-              : null;
-          } else if (
-            TERMINAL_RUN_STATUSES.includes(runStatus as (typeof TERMINAL_RUN_STATUSES)[number])
-          ) {
-            activeStartedAt = null;
-            elapsedMs = 0;
-          }
+      const latestRun = latestRuns[0];
+      if (latestRun) {
+        const runStatus = latestRun.status;
+        if (ACTIVE_RUN_STATUSES.includes(runStatus as (typeof ACTIVE_RUN_STATUSES)[number])) {
+          const runStart = latestRun.startedAt ?? latestRun.createdAt;
+          activeStartedAt = coerceDate(runStart);
+          elapsedMs = activeStartedAt
+            ? Math.max(0, now.getTime() - activeStartedAt.getTime())
+            : null;
+        } else if (
+          TERMINAL_RUN_STATUSES.includes(runStatus as (typeof TERMINAL_RUN_STATUSES)[number])
+        ) {
+          activeStartedAt = null;
+          elapsedMs = 0;
         }
-      } else {
-        activeStartedAt = sourceIssue.startedAt ?? sourceIssue.executionLockedAt ?? null;
+      } else if (sourceIssue.originKind !== "routine_execution") {
+        // No run has ever been linked to this card, so there is no agent
+        // activity to measure. Card age is the signal in exactly this case:
+        // the agent has not picked the card up at all. A routine's
+        // `issues.startedAt` is its first-ever tick rather than an episode
+        // start, so it stays unusable and the arm does not fire.
+        activeStartedAt = coerceDate(sourceIssue.startedAt ?? sourceIssue.executionLockedAt);
         elapsedMs = activeStartedAt
           ? Math.max(0, now.getTime() - activeStartedAt.getTime())
           : null;
       }
+    }
+
+    // Platform-outage time is not agent activity. When the control plane was
+    // down the agent could not have worked at all, so that window is removed
+    // from the measured episode before the threshold is applied: a card that
+    // was blocked by an outage must not read as an idle agent (OOP-9153).
+    const measuredElapsedMs = elapsedMs;
+    const outageBlockedMs =
+      elapsedMs === null
+        ? 0
+        : outageOverlapMs(
+            outageWindows,
+            activeStartedAt ?? coerceDate(sourceIssue.startedAt ?? sourceIssue.executionLockedAt),
+            now,
+          );
+    if (elapsedMs !== null) {
+      elapsedMs = Math.max(0, elapsedMs - outageBlockedMs);
     }
 
     // The long-active arm measures card age, so a card parked on a
@@ -621,6 +751,9 @@ export function productivityReviewService(db: Db, deps?: { enqueueWakeup?: Enque
     // agent attempt was quota-killed was refused, not idle, and the arm must
     // not fire for it (OOP-8961).
     //
+    // The same holds for a platform outage: a card whose every agent attempt
+    // was killed by an outage was blocked, not idle (OOP-9153).
+    //
     // Runs that never dispatched -- a scheduled retry suppressed because the
     // issue reached a terminal status -- are bookkeeping, not agent attempts.
     // They say nothing about whether the agent got a chance to work, so they
@@ -628,10 +761,15 @@ export function productivityReviewService(db: Db, deps?: { enqueueWakeup?: Enque
     const agentAttempts = terminalRuns.filter((run) => run.startedAt !== null);
     const quotaRefusedCard =
       agentAttempts.length > 0 && agentAttempts.every((run) => isProviderQuotaRun(run));
+    const outageBlockedCard =
+      agentAttempts.length > 0 && agentAttempts.every((run) => isOutageKilledRun(run));
 
     const noComment = noCommentStreak >= thresholds.noCommentStreakRuns;
     const longActive =
-      !quotaRefusedCard && elapsedMs !== null && elapsedMs >= thresholds.longActiveMs;
+      !quotaRefusedCard &&
+      !outageBlockedCard &&
+      elapsedMs !== null &&
+      elapsedMs >= thresholds.longActiveMs;
     const highChurn =
       runCountLastHour >= thresholds.highChurnHourly ||
       assigneeRunCommentCountLastHour >= thresholds.highChurnHourly ||
@@ -642,7 +780,13 @@ export function productivityReviewService(db: Db, deps?: { enqueueWakeup?: Enque
 
     const triggerReasons: string[] = [];
     if (noComment) triggerReasons.push(`${noCommentStreak} consecutive completed issue-linked runs had no run-created issue comment`);
-    if (longActive) triggerReasons.push(`current active episode has lasted ${msToHuman(elapsedMs)}`);
+    if (longActive) {
+      triggerReasons.push(
+        outageBlockedMs > 0
+          ? `current active episode has lasted ${msToHuman(elapsedMs)} (${msToHuman(measuredElapsedMs)} measured, less ${msToHuman(outageBlockedMs)} of platform outage)`
+          : `current active episode has lasted ${msToHuman(elapsedMs)}`,
+      );
+    }
     if (highChurn) {
       triggerReasons.push(
         `${runCountLastHour} runs/${assigneeRunCommentCountLastHour} assignee-run comments in 1h; ${runCountLastSixHours} runs/${assigneeRunCommentCountLastSixHours} assignee-run comments in 6h`,
@@ -664,6 +808,8 @@ export function productivityReviewService(db: Db, deps?: { enqueueWakeup?: Enque
       commentCountLastHour: assigneeRunCommentCountLastHour,
       commentCountLastSixHours: assigneeRunCommentCountLastSixHours,
       elapsedMs,
+      measuredElapsedMs,
+      outageBlockedMs,
       latestRuns: latestRuns.slice(0, 5),
       latestComments,
       costCents: costRow.costCents,
@@ -743,6 +889,11 @@ export function productivityReviewService(db: Db, deps?: { enqueueWakeup?: Enque
       `- Active queued/running/scheduled runs: ${evidence.activeRunCount}`,
       `- No-comment completed-run streak: ${evidence.noCommentStreak}`,
       `- Current active elapsed time: ${msToHuman(evidence.elapsedMs)}`,
+      ...(evidence.outageBlockedMs > 0
+        ? [
+            `- Measured episode before platform-outage adjustment: ${msToHuman(evidence.measuredElapsedMs)} (${msToHuman(evidence.outageBlockedMs)} removed as control-plane outage)`,
+          ]
+        : []),
       `- Runs in rolling windows: ${evidence.runCountLastHour}/1h, ${evidence.runCountLastSixHours}/6h`,
       `- Assignee run-linked comments total/window: ${evidence.commentCount} total, ${evidence.commentCountLastHour}/1h, ${evidence.commentCountLastSixHours}/6h`,
       `- Cost events total: ${evidence.costCents} cents`,
@@ -962,6 +1113,7 @@ export function productivityReviewService(db: Db, deps?: { enqueueWakeup?: Enque
     };
 
     const prefixCache = new Map<string, string>();
+    const outageWindowCache = new Map<string, OutageWindow[]>();
     for (const candidate of candidates) {
       if (!candidate.assigneeAgentId) {
         result.skipped += 1;
@@ -985,7 +1137,12 @@ export function productivityReviewService(db: Db, deps?: { enqueueWakeup?: Enque
         result.skipped += 1;
         continue;
       }
-      const evidence = await collectEvidence(candidate, sourceAgent, thresholds, now);
+      let outageWindows = outageWindowCache.get(candidate.companyId);
+      if (!outageWindows) {
+        outageWindows = await detectOutageWindows(candidate.companyId, now);
+        outageWindowCache.set(candidate.companyId, outageWindows);
+      }
+      const evidence = await collectEvidence(candidate, sourceAgent, thresholds, now, outageWindows);
       if (!evidence) {
         result.skipped += 1;
         continue;
@@ -1041,7 +1198,13 @@ export function productivityReviewService(db: Db, deps?: { enqueueWakeup?: Enque
     ]);
     if (!sourceIssue || !sourceAgent || !openReview) return { held: false as const };
     if (sourceAgent.companyId !== input.companyId) return { held: false as const };
-    const evidence = await collectEvidence(sourceIssue, sourceAgent, thresholds, now);
+    const evidence = await collectEvidence(
+      sourceIssue,
+      sourceAgent,
+      thresholds,
+      now,
+      await detectOutageWindows(input.companyId, now),
+    );
     if (!evidence || !isSoftStopTrigger(evidence.trigger)) return { held: false as const };
     return {
       held: true as const,

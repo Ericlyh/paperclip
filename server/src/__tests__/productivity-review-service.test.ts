@@ -121,7 +121,7 @@ describeEmbeddedPostgres("productivity review service", () => {
     count: number;
     now: Date;
     withRunComments?: boolean;
-    status?: "succeeded" | "failed" | "cancelled";
+    status?: "succeeded" | "failed" | "cancelled" | "running" | "queued";
     error?: string | null;
     errorCode?: string | null;
     spacingMs?: number;
@@ -129,22 +129,34 @@ describeEmbeddedPostgres("productivity review service", () => {
     // issue reached a terminal status) has no startedAt. The long-active arm
     // must not count it as an agent attempt.
     startedAt?: Date | null;
+    // A run that is still going has no finishedAt; a run the control plane
+    // killed during an outage was finalized long after its last output.
+    finishedAt?: Date | null;
+    lastOutputAt?: Date | null;
   }) {
     const runs: Array<typeof heartbeatRuns.$inferInsert> = [];
     for (let index = 0; index < input.count; index += 1) {
       const runId = randomUUID();
       const createdAt = new Date(input.now.getTime() - index * (input.spacingMs ?? 60_000));
+      const status = input.status ?? "succeeded";
+      const isActive = status === "running" || status === "queued";
       runs.push({
         id: runId,
         companyId: input.companyId,
         agentId: input.agentId,
-        status: input.status ?? "succeeded",
+        status,
         error: input.error ?? null,
         errorCode: input.errorCode ?? null,
         invocationSource: "assignment",
         triggerDetail: "system",
         startedAt: input.startedAt === undefined ? createdAt : input.startedAt,
-        finishedAt: new Date(createdAt.getTime() + 30_000),
+        finishedAt:
+          input.finishedAt === undefined
+            ? isActive
+              ? null
+              : new Date(createdAt.getTime() + 30_000)
+            : input.finishedAt,
+        lastOutputAt: input.lastOutputAt ?? null,
         contextSnapshot: { issueId: input.issueId, taskId: input.issueId },
         livenessState: "advanced",
         nextAction: "Continue processing the next batch.",
@@ -727,6 +739,11 @@ describeEmbeddedPostgres("productivity review service", () => {
     // were NOT provider refusals, still raises the review. The runs carry
     // run-linked comments so the no-comment-streak arm stays out of the way
     // and the assertion proves the long-active arm itself fired.
+    //
+    // Since OOP-9153 the episode is measured from the latest run rather than
+    // from the card's age, so the card's newest attempt is the one that has
+    // to be running: 12 ordinary failures followed by an attempt that started
+    // 7h ago and never ended.
     const now = new Date("2026-04-28T12:00:00.000Z");
     const seeded = await seedAssignedIssue({
       status: "in_progress",
@@ -737,12 +754,20 @@ describeEmbeddedPostgres("productivity review service", () => {
       agentId: seeded.coderId,
       issueId: seeded.issueId,
       count: 12,
-      now,
+      now: new Date(now.getTime() - 7 * 60 * 60 * 1000 - RUN_SPACING_MS),
       status: "failed",
       error: ORDINARY_FAILURE_ERROR,
       errorCode: "acpx_turn_failed",
       spacingMs: RUN_SPACING_MS,
       withRunComments: true,
+    });
+    await insertRuns({
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
+      issueId: seeded.issueId,
+      count: 1,
+      now: new Date(now.getTime() - 7 * 60 * 60 * 1000),
+      status: "running",
     });
 
     const service = productivityReviewService(db);
@@ -770,7 +795,7 @@ describeEmbeddedPostgres("productivity review service", () => {
       agentId: seeded.coderId,
       issueId: seeded.issueId,
       count: 3,
-      now,
+      now: new Date(now.getTime() - 7 * 60 * 60 * 1000 - RUN_SPACING_MS),
       status: "failed",
       error: ORDINARY_FAILURE_ERROR,
       errorCode: "acpx_turn_failed",
@@ -781,11 +806,20 @@ describeEmbeddedPostgres("productivity review service", () => {
       agentId: seeded.coderId,
       issueId: seeded.issueId,
       count: 12,
-      now: new Date(now.getTime() - 45 * 60_000),
+      now: new Date(now.getTime() - 7 * 60 * 60 * 1000 - 45 * 60_000),
       status: "failed",
       error: QUOTA_RUN_ERROR,
       errorCode: "acpx_turn_failed",
       spacingMs: RUN_SPACING_MS,
+    });
+    // The newest attempt is the one still running past the threshold.
+    await insertRuns({
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
+      issueId: seeded.issueId,
+      count: 1,
+      now: new Date(now.getTime() - 7 * 60 * 60 * 1000),
+      status: "running",
     });
 
     const service = productivityReviewService(db);
@@ -794,6 +828,131 @@ describeEmbeddedPostgres("productivity review service", () => {
     expect(result.created).toBe(1);
     const [review] = await listProductivityReviews(seeded.companyId);
     expect(review?.description).toContain("Primary trigger: `long_active_duration`");
+  });
+
+  // OOP-9153: the long-active arm measured card age on the manual branch, so
+  // a card that merely stayed `in_progress` -- here through a control-plane
+  // outage -- read as hours of agent inactivity. The episode is the agent's
+  // own work, measured from its latest run; a terminal run means the agent is
+  // done, so the card is idle and the arm must not fire.
+  it("does not raise a long-active review for a manual card whose latest run is terminal", async () => {
+    const now = new Date("2026-04-28T12:00:00.000Z");
+    const seeded = await seedAssignedIssue({
+      status: "in_progress",
+      startedAt: new Date(now.getTime() - 7 * 60 * 60 * 1000),
+    });
+    // 12 runs with run-linked comments, 15 minutes apart: the churn arm stays
+    // out of the way and the no-comment streak is zero, so the long-active arm
+    // is the only trigger under test. The newest run is terminal, so the card
+    // carries 7h of age and 0 of agent inactivity.
+    await insertRuns({
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
+      issueId: seeded.issueId,
+      count: 12,
+      now,
+      status: "succeeded",
+      spacingMs: RUN_SPACING_MS,
+      withRunComments: true,
+    });
+
+    const service = productivityReviewService(db);
+    const result = await service.reconcileProductivityReviews({ now, companyId: seeded.companyId });
+
+    expect(result.created).toBe(0);
+    expect(await listProductivityReviews(seeded.companyId)).toHaveLength(0);
+  });
+
+  // OOP-9153: a run whose child died while the control plane was unreachable
+  // is only finalized when the server comes back, so the gap between its last
+  // output and its finalization is the outage window. The agent never got a
+  // turn: those runs are not evidence of an inactive agent, and a card whose
+  // every attempt died that way was blocked, not idle.
+  it("does not raise a review for a card whose every agent attempt was killed by a platform outage", async () => {
+    const now = new Date("2026-04-28T12:00:00.000Z");
+    const seeded = await seedAssignedIssue({
+      status: "in_progress",
+      startedAt: new Date(now.getTime() - 7 * 60 * 60 * 1000),
+    });
+    // The OOP-9104 shape: the child died at 12:19 and the server only
+    // finalized the run at 16:05, after the control plane came back.
+    await insertRuns({
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
+      issueId: seeded.issueId,
+      count: 12,
+      now: new Date(now.getTime() - 3 * 60 * 60 * 1000),
+      status: "failed",
+      error: "Process exited unexpectedly",
+      errorCode: "process_lost",
+      spacingMs: RUN_SPACING_MS,
+      lastOutputAt: new Date(now.getTime() - 3 * 60 * 60 * 1000),
+      finishedAt: new Date(now.getTime() - 60_000),
+    });
+
+    const service = productivityReviewService(db);
+    const result = await service.reconcileProductivityReviews({ now, companyId: seeded.companyId });
+
+    expect(result.created).toBe(0);
+    expect(await listProductivityReviews(seeded.companyId)).toHaveLength(0);
+  });
+
+  // OOP-9153: outage time is not agent activity. An attempt that is still
+  // running 7h after it started would trip the threshold on its own, but 3h of
+  // that episode were a control-plane outage, in which no agent could have
+  // worked at all.
+  it("does not count platform-outage time as agent inactivity on a still-running attempt", async () => {
+    const now = new Date("2026-04-28T12:00:00.000Z");
+    const seeded = await seedAssignedIssue({
+      status: "in_progress",
+      startedAt: new Date(now.getTime() - 7 * 60 * 60 * 1000),
+    });
+    // A sibling card carries the outage: its run stopped producing output at
+    // now-6h and was only finalized at now-3h, when the control plane came
+    // back.
+    const siblingIssueId = randomUUID();
+    await db.insert(issues).values({
+      id: siblingIssueId,
+      companyId: seeded.companyId,
+      title: "Sibling card caught in the outage",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId: seeded.coderId,
+      parentId: null,
+      originKind: "manual",
+      issueNumber: 2,
+      identifier: `${seeded.issuePrefix}-2`,
+      startedAt: seeded.createdAt,
+      createdAt: seeded.createdAt,
+      updatedAt: seeded.createdAt,
+    });
+    await insertRuns({
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
+      issueId: siblingIssueId,
+      count: 1,
+      now: new Date(now.getTime() - 6 * 60 * 60 * 1000),
+      status: "failed",
+      error: "Process exited unexpectedly",
+      errorCode: "process_lost",
+      lastOutputAt: new Date(now.getTime() - 6 * 60 * 60 * 1000),
+      finishedAt: new Date(now.getTime() - 3 * 60 * 60 * 1000),
+    });
+    // The card under review: one attempt started 7h ago and never ended.
+    await insertRuns({
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
+      issueId: seeded.issueId,
+      count: 1,
+      now: new Date(now.getTime() - 7 * 60 * 60 * 1000),
+      status: "running",
+    });
+
+    const service = productivityReviewService(db);
+    const result = await service.reconcileProductivityReviews({ now, companyId: seeded.companyId });
+
+    expect(result.created).toBe(0);
+    expect(await listProductivityReviews(seeded.companyId)).toHaveLength(0);
   });
 
   it("skips a long-active candidate while its assignee is paused and reviews it once unpaused", async () => {
