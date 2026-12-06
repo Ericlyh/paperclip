@@ -955,6 +955,89 @@ describeEmbeddedPostgres("productivity review service", () => {
     expect(await listProductivityReviews(seeded.companyId)).toHaveLength(0);
   });
 
+  // OOP-9153: the production incident, replayed row for row. At 18:08:36 on
+  // 2026-12-06 the review card OOP-9141 was raised against OOP-9104 reporting
+  // "current active episode has lasted 6h 0m" -- six hours of card age, of
+  // which three hours and forty-five minutes were a control-plane outage in
+  // which no run could be dispatched. The rows below are the ones the
+  // production database held for OOP-9104 at that moment.
+  it("raises no review for the OOP-9104 production shape", async () => {
+    const reviewGeneratedAt = new Date("2026-12-06T18:08:36.966Z");
+    const seeded = await seedAssignedIssue({
+      status: "in_progress",
+      startedAt: new Date("2026-12-06T12:08:22.222Z"),
+    });
+    const runs: Array<typeof heartbeatRuns.$inferInsert> = [
+      {
+        id: randomUUID(),
+        companyId: seeded.companyId,
+        agentId: seeded.coderId,
+        status: "failed",
+        error: "Agent process exited unexpectedly",
+        errorCode: "process_lost",
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        startedAt: new Date("2026-12-06T12:08:22.222Z"),
+        lastOutputAt: new Date("2026-12-06T12:19:27.000Z"),
+        finishedAt: new Date("2026-12-06T16:05:29.000Z"),
+        contextSnapshot: { issueId: seeded.issueId, taskId: seeded.issueId },
+        livenessState: "stalled",
+        createdAt: new Date("2026-12-06T10:24:52.000Z"),
+        updatedAt: new Date("2026-12-06T16:05:29.000Z"),
+      },
+      {
+        id: randomUUID(),
+        companyId: seeded.companyId,
+        agentId: seeded.coderId,
+        status: "succeeded",
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        startedAt: new Date("2026-12-06T16:45:06.000Z"),
+        lastOutputAt: new Date("2026-12-06T16:50:32.000Z"),
+        finishedAt: new Date("2026-12-06T16:50:32.000Z"),
+        contextSnapshot: { issueId: seeded.issueId, taskId: seeded.issueId },
+        livenessState: "advanced",
+        createdAt: new Date("2026-12-06T16:05:30.000Z"),
+        updatedAt: new Date("2026-12-06T16:50:32.000Z"),
+      },
+      {
+        // Queued at 16:50:32 and still waiting for a slot when the review was
+        // generated -- the agent had not begun this attempt.
+        id: randomUUID(),
+        companyId: seeded.companyId,
+        agentId: seeded.coderId,
+        status: "queued",
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        startedAt: null,
+        contextSnapshot: { issueId: seeded.issueId, taskId: seeded.issueId },
+        livenessState: "waiting",
+        createdAt: new Date("2026-12-06T16:50:32.000Z"),
+        updatedAt: new Date("2026-12-06T16:50:32.000Z"),
+      },
+    ];
+    await db.insert(heartbeatRuns).values(runs);
+    // The productive run posted its delivery comments.
+    await db.insert(issueComments).values({
+      companyId: seeded.companyId,
+      issueId: seeded.issueId,
+      authorAgentId: seeded.coderId,
+      createdByRunId: runs[1]!.id,
+      body: "Delivery comment",
+      createdAt: new Date("2026-12-06T16:50:00.000Z"),
+      updatedAt: new Date("2026-12-06T16:50:00.000Z"),
+    });
+
+    const service = productivityReviewService(db);
+    const result = await service.reconcileProductivityReviews({
+      now: reviewGeneratedAt,
+      companyId: seeded.companyId,
+    });
+
+    expect(result.created).toBe(0);
+    expect(await listProductivityReviews(seeded.companyId)).toHaveLength(0);
+  });
+
   it("skips a long-active candidate while its assignee is paused and reviews it once unpaused", async () => {
     const now = new Date("2026-04-28T12:00:00.000Z");
     const seeded = await seedAssignedIssue({
